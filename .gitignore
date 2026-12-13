@@ -1,0 +1,9 @@
+# Agent skills
+.agents/
+skills-lock.json
+
+# Dependencies & local secrets
+node_modules/
+.env
+.env.*
+!.env.example
