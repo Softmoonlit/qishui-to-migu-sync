@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import { startService } from './app.js';
 import { loadConfig } from './config.js';
 import { createLogger } from './logger.js';
+import { registerShutdownSignals } from './shutdown.js';
 
 async function main(): Promise<void> {
   if (fs.existsSync('.env') && typeof process.loadEnvFile === 'function') {
@@ -22,7 +23,10 @@ async function main(): Promise<void> {
   });
 
   try {
-    await startService({ config, logger });
+    const service = await startService({ config, logger });
+    registerShutdownSignals({
+      onShutdown: (signal) => service.shutdown(signal),
+    });
   } catch (error) {
     logger.error('service_bootstrap_failed', { error });
     process.exit(1);

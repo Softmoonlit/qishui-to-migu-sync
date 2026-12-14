@@ -21,6 +21,7 @@ import {
 } from './migu/client.js';
 import { SyncQueue } from './sync/queue.js';
 import { SyncWorker } from './sync/worker.js';
+import { createGracefulShutdown, type ShutdownFn } from './shutdown.js';
 
 export interface StartServiceOptions {
   config: AppConfig;
@@ -33,6 +34,7 @@ export interface StartServiceOptions {
   onPauseKeepalive?: () => void;
   credentialPollIntervalMs?: number;
   watchCredentialDir?: typeof fsSync.watch;
+  shutdownGracePeriodMs?: number;
 }
 
 export interface RunningService {
@@ -40,6 +42,7 @@ export interface RunningService {
   baseUrl: string;
   getHealth: () => HealthSnapshot;
   waitForIdle: () => Promise<void>;
+  shutdown: ShutdownFn;
   stop: () => Promise<void>;
 }
 
@@ -255,24 +258,52 @@ export async function startService(options: StartServiceOptions): Promise<Runnin
     miguAuth,
   });
 
+  const closeHttpServer = (): Promise<void> =>
+    new Promise<void>((resolve, reject) => {
+      if (!server.listening) {
+        resolve();
+        return;
+      }
+      server.close((err) => {
+        if (err && (err as NodeJS.ErrnoException).code !== 'ERR_SERVER_NOT_RUNNING') {
+          reject(err);
+          return;
+        }
+        resolve();
+      });
+      server.closeIdleConnections?.();
+    });
+
+  const shutdown = createGracefulShutdown({
+    logger,
+    gracePeriodMs: options.shutdownGracePeriodMs,
+    onShutdownStart: () => {
+      shuttingDown = true;
+    },
+    closeHttpServer,
+    stopKeepalive: () => {
+      keepalive.stop();
+    },
+    stopCredentialWatcher: () => {
+      credentialWatcher.stop();
+    },
+    clearPendingBatch: () => {
+      syncQueue.clearPending();
+    },
+    waitForInFlightMutex: () => mutex.waitForIdle(),
+    onForceTimeout: () => {
+      server.closeAllConnections?.();
+    },
+  });
+
   return {
     server,
     baseUrl,
     getHealth,
     waitForIdle: () => syncQueue.waitForIdle(),
-    stop: () =>
-      new Promise<void>((resolve, reject) => {
-        shuttingDown = true;
-        keepalive.stop();
-        credentialWatcher.stop();
-        syncQueue.clearPending();
-        server.close((err) => {
-          if (err) {
-            reject(err);
-            return;
-          }
-          resolve();
-        });
-      }),
+    shutdown,
+    stop: async () => {
+      await shutdown('STOP');
+    },
   };
 }

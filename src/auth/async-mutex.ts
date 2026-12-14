@@ -16,4 +16,13 @@ export class AsyncMutex {
       release();
     }
   }
+
+  async waitForIdle(): Promise<void> {
+    let snapshot = this.tail;
+    await snapshot;
+    while (this.tail !== snapshot) {
+      snapshot = this.tail;
+      await snapshot;
+    }
+  }
 }

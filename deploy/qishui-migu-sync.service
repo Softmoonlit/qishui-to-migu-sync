@@ -1,0 +1,21 @@
+[Unit]
+Description=Qishui to Migu Incremental Playlist Sync Service
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=kilome
+WorkingDirectory=/home/kilome/projects/1111
+EnvironmentFile=/home/kilome/projects/1111/.env
+ExecStartPre=/usr/bin/env node /home/kilome/projects/1111/scripts/check-deps.mjs
+ExecStart=/usr/bin/env node /home/kilome/projects/1111/dist/index.js
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=20
+KillSignal=SIGTERM
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

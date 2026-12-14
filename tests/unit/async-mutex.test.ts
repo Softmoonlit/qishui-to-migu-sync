@@ -85,4 +85,29 @@ describe('AsyncMutex', () => {
     expect(observedInputs).toEqual(['token-v0', 'token-v1']);
     expect(currentToken).toBe('token-v2');
   });
+
+  it('waitForIdle resolves immediately when idle and waits for all in-flight and queued tasks', async () => {
+    const mutex = new AsyncMutex();
+    await mutex.waitForIdle();
+
+    const events: string[] = [];
+    const t1 = mutex.runExclusive(async () => {
+      events.push('t1-start');
+      await delay(30);
+      events.push('t1-end');
+    });
+    const t2 = mutex.runExclusive(async () => {
+      events.push('t2-start');
+      await delay(15);
+      events.push('t2-end');
+      throw new Error('t2-failed');
+    });
+
+    const idlePromise = mutex.waitForIdle().then(() => {
+      events.push('idle');
+    });
+
+    await Promise.allSettled([t1, t2, idlePromise]);
+    expect(events).toEqual(['t1-start', 't1-end', 't2-start', 't2-end', 'idle']);
+  });
 });
