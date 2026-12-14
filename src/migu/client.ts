@@ -6,7 +6,14 @@ import {
 } from 'migu-api-enhanced';
 import type { AsyncMutex } from '../auth/async-mutex.js';
 import type { CredentialStore } from '../auth/credential-store.js';
-import type { CanListenItem, MiguSearchSinger, MiguSearchSong } from '../domain/types.js';
+import type {
+  CanListenItem,
+  MiguSearchSinger,
+  MiguSearchSong,
+  SavedCredentialResult,
+} from '../domain/types.js';
+
+export type PacmTokenSource = string | (() => string | null);
 
 export interface RawUserScopedResponse {
   data?: {
@@ -61,6 +68,7 @@ export interface MiguClientOptions {
   timeoutMs: number;
   sdk?: Partial<MiguSdkAdapter>;
   onTokenRotated?: (updatedAt: string) => void;
+  onTokenPersisted?: (saved: SavedCredentialResult) => void;
 }
 
 interface MiguErrorOptions {
@@ -393,6 +401,7 @@ export class MiguClient {
   private readonly timeoutMs: number;
   private readonly sdk: MiguSdkAdapter;
   private readonly onTokenRotated?: (updatedAt: string) => void;
+  private readonly onTokenPersisted?: (saved: SavedCredentialResult) => void;
 
   constructor(options: MiguClientOptions) {
     this.credentialStore = options.credentialStore;
@@ -403,11 +412,13 @@ export class MiguClient {
       ...options.sdk,
     };
     this.onTokenRotated = options.onTokenRotated;
+    this.onTokenPersisted = options.onTokenPersisted;
   }
 
   private async invokeUserScoped(
     operation: string,
-    fn: () => Promise<RawUserScopedResponse>,
+    tokenSource: PacmTokenSource,
+    fn: (pacmtoken: string) => Promise<RawUserScopedResponse>,
     fallbackPersistToken?: string,
   ): Promise<{
     code: string;
@@ -417,9 +428,15 @@ export class MiguClient {
     savedUpdatedAt: string | null;
   }> {
     return this.mutex.runExclusive(async () => {
+      const resolvedRaw = typeof tokenSource === 'function' ? tokenSource() : tokenSource;
+      const resolvedToken = typeof resolvedRaw === 'string' ? resolvedRaw.trim() : '';
+      if (resolvedToken.length === 0) {
+        throw new MiguAuthExpiredError(`Migu pacmtoken is unavailable during ${operation}`);
+      }
+
       let raw: RawUserScopedResponse;
       try {
-        raw = await withTimeout(operation, this.timeoutMs, fn);
+        raw = await withTimeout(operation, this.timeoutMs, () => fn(resolvedToken));
       } catch (error) {
         throw classifyUserScopedThrow(operation, error);
       }
@@ -463,6 +480,7 @@ export class MiguClient {
       if (tokenToPersist !== null) {
         const saved = await this.credentialStore.saveAtomically(tokenToPersist);
         savedUpdatedAt = saved.updatedAt;
+        this.onTokenPersisted?.(saved);
         this.onTokenRotated?.(saved.updatedAt);
       }
 
@@ -476,9 +494,9 @@ export class MiguClient {
     });
   }
 
-  async queryUserInfo(pacmtoken: string): Promise<QueryUserInfoResult> {
-    const res = await this.invokeUserScoped('queryUserInfo', () =>
-      this.sdk.queryUserInfo(pacmtoken),
+  async queryUserInfo(tokenSource: PacmTokenSource): Promise<QueryUserInfoResult> {
+    const res = await this.invokeUserScoped('queryUserInfo', tokenSource, (token) =>
+      this.sdk.queryUserInfo(token),
     );
     return {
       code: res.code,
@@ -493,7 +511,8 @@ export class MiguClient {
     const trimmed = pacmtoken.trim();
     const res = await this.invokeUserScoped(
       'queryUserInfo',
-      () => this.sdk.queryUserInfo(trimmed),
+      trimmed,
+      (token) => this.sdk.queryUserInfo(token),
       trimmed,
     );
     const effectivePacmToken = res.newPacmToken ?? trimmed;
@@ -509,7 +528,7 @@ export class MiguClient {
   }
 
   async addSongToMyList(
-    pacmtoken: string,
+    tokenSource: PacmTokenSource,
     playlistId: string,
     contentIds: readonly string[],
   ): Promise<AddSongToMyListResult> {
@@ -528,8 +547,8 @@ export class MiguClient {
     }
 
     const joinedIds = cleanedIds.join(',');
-    const res = await this.invokeUserScoped('addSongToMyList', () =>
-      this.sdk.addSongToMyList(pacmtoken, playlistId, joinedIds),
+    const res = await this.invokeUserScoped('addSongToMyList', tokenSource, (token) =>
+      this.sdk.addSongToMyList(token, playlistId, joinedIds),
     );
 
     const payload =

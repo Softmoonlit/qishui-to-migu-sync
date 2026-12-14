@@ -2,6 +2,7 @@ import type {
   BatchCompletionSummary,
   BatchProcessResult,
   CatalogMatchResult,
+  SleepFn,
   SourceTrack,
   SyncBatch,
 } from '../domain/types.js';
@@ -20,7 +21,7 @@ export const TRACK_THROTTLE_MIN_MS = 300;
 export const TRACK_THROTTLE_MAX_MS = 500;
 export const CHUNK_THROTTLE_MS = 500;
 
-export type SleepFn = (ms: number) => Promise<void>;
+export type { SleepFn };
 
 export interface SyncWorkerOptions {
   matcher: Pick<CatalogMatcher, 'matchTrack'>;

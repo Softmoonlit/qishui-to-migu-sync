@@ -1,10 +1,28 @@
+import type { SleepFn } from '../domain/types.js';
 import type { Logger } from '../logger.js';
 import { MiguAuthExpiredError, type QueryUserInfoResult } from '../migu/client.js';
-import type { SleepFn } from '../sync/worker.js';
 
 export const DEFAULT_KEEPALIVE_RETRY_DELAYS_MS: readonly number[] = [30_000, 120_000];
 
-export type StartupVerifyOutcome = 'ok' | 'expired' | 'transient_failed';
+export type VerifyOutcome = 'ok' | 'expired' | 'transient_failed';
+
+type VerifyPhase = 'startup' | 'keepalive';
+
+const PHASE_EVENTS: Record<
+  VerifyPhase,
+  { authExpired: string; retryScheduled: string; transientFailed: string }
+> = {
+  startup: {
+    authExpired: 'startup_auth_expired',
+    retryScheduled: 'startup_auth_retry_scheduled',
+    transientFailed: 'startup_auth_check_transient_failed',
+  },
+  keepalive: {
+    authExpired: 'keepalive_auth_expired',
+    retryScheduled: 'keepalive_retry_scheduled',
+    transientFailed: 'keepalive_transient_failed',
+  },
+};
 
 export interface KeepaliveManagerOptions {
   intervalMs: number;
@@ -88,7 +106,7 @@ export class KeepaliveManager {
     this.clearTimer();
   }
 
-  async verifyStartup(initialToken: string): Promise<StartupVerifyOutcome> {
+  async verifyStartup(initialToken: string): Promise<VerifyOutcome> {
     const startGen = this.generation;
     const outcome = await this.verifyWithRetry(
       () => initialToken,
@@ -153,9 +171,10 @@ export class KeepaliveManager {
 
   private async verifyWithRetry(
     resolveToken: () => string | null,
-    phase: 'startup' | 'keepalive',
+    phase: VerifyPhase,
     isCancelled: () => boolean,
-  ): Promise<StartupVerifyOutcome> {
+  ): Promise<VerifyOutcome> {
+    const events = PHASE_EVENTS[phase];
     const maxAttempts = this.retryDelaysMs.length + 1;
     let lastError: unknown;
 
@@ -206,16 +225,13 @@ export class KeepaliveManager {
       }
 
       if (attemptError instanceof MiguAuthExpiredError) {
-        this.logger.error(
-          phase === 'startup' ? 'startup_auth_expired' : 'keepalive_auth_expired',
-          {
-            miguAuth: 'expired',
-            code: attemptError.code,
-            statusCode: attemptError.statusCode,
-            reason: attemptError.message,
-            attempt,
-          },
-        );
+        this.logger.error(events.authExpired, {
+          miguAuth: 'expired',
+          code: attemptError.code,
+          statusCode: attemptError.statusCode,
+          reason: attemptError.message,
+          attempt,
+        });
         this.pause();
         this.onAuthExpired(attemptError);
         return 'expired';
@@ -227,26 +243,20 @@ export class KeepaliveManager {
         break;
       }
 
-      this.logger.warn(
-        phase === 'startup' ? 'startup_auth_retry_scheduled' : 'keepalive_retry_scheduled',
-        {
-          attempt,
-          maxAttempts,
-          delayMs,
-          error: attemptError,
-        },
-      );
+      this.logger.warn(events.retryScheduled, {
+        attempt,
+        maxAttempts,
+        delayMs,
+        error: attemptError,
+      });
       await this.sleepFn(delayMs);
     }
 
     if (!isCancelled()) {
-      this.logger.warn(
-        phase === 'startup' ? 'startup_auth_check_transient_failed' : 'keepalive_transient_failed',
-        {
-          attempts: maxAttempts,
-          error: lastError,
-        },
-      );
+      this.logger.warn(events.transientFailed, {
+        attempts: maxAttempts,
+        error: lastError,
+      });
     }
 
     return 'transient_failed';

@@ -3,7 +3,6 @@ import http from 'node:http';
 import { z, type ZodType } from 'zod';
 import type { HealthSnapshot, MiguAuthStatus, SourceTrack } from '../domain/types.js';
 import type { Logger } from '../logger.js';
-import { MiguAuthExpiredError, MiguUpstreamTransientError } from '../migu/client.js';
 import type { EnqueueResult } from '../sync/queue.js';
 
 export const MAX_BODY_BYTES = 1_048_576; // 1 MB
@@ -220,15 +219,22 @@ export const UpdateMiguTokenSchema = z.object({
   pacmtoken: z.string().trim().min(1),
 });
 
-export interface UpdateMiguTokenOutcome {
-  updated: true;
-  miguAuth: 'ok';
-  tokenUpdatedAt: string;
-}
+export type UpdateMiguTokenOutcome =
+  | {
+      status: 'ok';
+      miguAuth: 'ok';
+      tokenUpdatedAt: string;
+    }
+  | {
+      status: 'invalid_token';
+      message: string;
+    }
+  | {
+      status: 'upstream_unavailable';
+    };
 
 export interface AdminMiguTokenRouteOptions {
   updateMiguToken: (pacmtoken: string) => Promise<UpdateMiguTokenOutcome>;
-  logger: Logger;
 }
 
 export function createAdminMiguTokenRoute(options: AdminMiguTokenRouteOptions): HttpRoute {
@@ -238,39 +244,25 @@ export function createAdminMiguTokenRoute(options: AdminMiguTokenRouteOptions): 
     requireAuth: true,
     handler: async (req, res) => {
       const body = await parseJsonWithSchema(req, UpdateMiguTokenSchema);
-      try {
-        const outcome = await options.updateMiguToken(body.pacmtoken);
+      const outcome = await options.updateMiguToken(body.pacmtoken);
+      if (outcome.status === 'ok') {
         sendJson(res, 200, {
-          updated: outcome.updated,
+          updated: true,
           miguAuth: outcome.miguAuth,
           tokenUpdatedAt: outcome.tokenUpdatedAt,
         });
-      } catch (error) {
-        if (error instanceof MiguAuthExpiredError) {
-          options.logger.warn('admin_migu_token_rejected', {
-            code: error.code,
-            statusCode: error.statusCode,
-            reason: error.message,
-          });
-          sendJson(res, 400, {
-            error: 'invalid_migu_token',
-            message: error.message,
-          });
-          return;
-        }
-        if (error instanceof MiguUpstreamTransientError) {
-          options.logger.warn('admin_migu_token_upstream_unavailable', {
-            code: error.code,
-            statusCode: error.statusCode,
-            error,
-          });
-          sendJson(res, 502, {
-            error: 'upstream_unavailable',
-          });
-          return;
-        }
-        throw error;
+        return;
       }
+      if (outcome.status === 'invalid_token') {
+        sendJson(res, 400, {
+          error: 'invalid_migu_token',
+          message: outcome.message,
+        });
+        return;
+      }
+      sendJson(res, 502, {
+        error: 'upstream_unavailable',
+      });
     },
   };
 }

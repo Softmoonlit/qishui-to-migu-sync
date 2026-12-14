@@ -1,3 +1,5 @@
+export type SleepFn = (ms: number) => Promise<void>;
+
 export type MiguAuthStatus = 'ok' | 'expired';
 
 export type LogLevel = 'debug' | 'info' | 'warn' | 'error';

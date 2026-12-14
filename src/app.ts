@@ -3,21 +3,23 @@ import { AsyncMutex } from './auth/async-mutex.js';
 import { CredentialStore } from './auth/credential-store.js';
 import { KeepaliveManager } from './auth/keepalive.js';
 import type { AppConfig } from './config.js';
-import type { HealthSnapshot, MiguAuthStatus } from './domain/types.js';
+import type { HealthSnapshot, MiguAuthStatus, SleepFn } from './domain/types.js';
 import {
   createAdminMiguTokenRoute,
   createHttpServer,
   createIngestTracksRoute,
+  type UpdateMiguTokenOutcome,
 } from './http/server.js';
 import type { Logger } from './logger.js';
 import { CatalogMatcher } from './matching/matcher.js';
 import {
   MiguAuthExpiredError,
   MiguClient,
+  MiguUpstreamTransientError,
   type MiguSdkAdapter,
 } from './migu/client.js';
 import { SyncQueue } from './sync/queue.js';
-import { SyncWorker, type SleepFn } from './sync/worker.js';
+import { SyncWorker } from './sync/worker.js';
 
 export interface StartServiceOptions {
   config: AppConfig;
@@ -51,11 +53,22 @@ export async function startService(options: StartServiceOptions): Promise<Runnin
   const mutex = new AsyncMutex();
   let keepalive: KeepaliveManager | undefined;
 
+  const markAuthExpired = (): void => {
+    miguAuth = 'expired';
+    currentPacmToken = null;
+    keepalive?.pause();
+    options.onPauseKeepalive?.();
+  };
+
   const miguClient = new MiguClient({
     credentialStore,
     mutex,
     timeoutMs: config.upstreamTimeoutMs,
     sdk: options.sdk,
+    onTokenPersisted: (saved) => {
+      currentPacmToken = saved.pacmtoken;
+      tokenUpdatedAt = saved.updatedAt;
+    },
     onTokenRotated: (updatedAt) => {
       tokenUpdatedAt = updatedAt;
       keepalive?.resetIfActive();
@@ -67,19 +80,14 @@ export async function startService(options: StartServiceOptions): Promise<Runnin
     retryDelaysMs: options.keepaliveRetryDelaysMs,
     sleep: options.keepaliveSleep,
     getCurrentToken: () => currentPacmToken,
-    queryUserInfo: (token) => miguClient.queryUserInfo(token),
-    onVerified: (result, usedToken) => {
+    queryUserInfo: () => miguClient.queryUserInfo(() => currentPacmToken),
+    onVerified: (result) => {
       miguAuth = 'ok';
-      currentPacmToken = result.newPacmToken ?? usedToken;
       if (result.savedUpdatedAt) {
         tokenUpdatedAt = result.savedUpdatedAt;
       }
     },
-    onAuthExpired: () => {
-      miguAuth = 'expired';
-      currentPacmToken = null;
-      options.onPauseKeepalive?.();
-    },
+    onAuthExpired: markAuthExpired,
     logger,
   });
 
@@ -111,27 +119,14 @@ export async function startService(options: StartServiceOptions): Promise<Runnin
     matcher,
     targetPlaylistId: config.miguTargetPlaylistId,
     logger,
-    addSongToMyList: async (playlistId, contentIds) => {
-      if (!currentPacmToken) {
-        throw new MiguAuthExpiredError('Migu pacmtoken is unavailable');
-      }
-      const res = await miguClient.addSongToMyList(currentPacmToken, playlistId, contentIds);
-      if (res.newPacmToken) {
-        currentPacmToken = res.newPacmToken;
-      }
-      return res;
-    },
+    addSongToMyList: (playlistId, contentIds) =>
+      miguClient.addSongToMyList(() => currentPacmToken, playlistId, contentIds),
     onBatchCompleted: (completedAt) => {
       lastSyncAt = completedAt;
     },
     isAuthExpired: () => miguAuth === 'expired',
     isShuttingDown: () => shuttingDown,
-    onAuthExpired: () => {
-      miguAuth = 'expired';
-      currentPacmToken = null;
-      keepalive.pause();
-      options.onPauseKeepalive?.();
-    },
+    onAuthExpired: markAuthExpired,
     sleep: options.sleep,
     random: options.random,
   });
@@ -159,24 +154,46 @@ export async function startService(options: StartServiceOptions): Promise<Runnin
         logger,
       }),
       createAdminMiguTokenRoute({
-        updateMiguToken: async (pacmtoken) => {
-          const result = await miguClient.verifyAndPersistToken(pacmtoken);
-          currentPacmToken = result.effectivePacmToken;
-          tokenUpdatedAt = result.savedUpdatedAt;
-          miguAuth = 'ok';
-          keepalive.startOrReset();
-          logger.info('admin_migu_token_updated', {
-            miguAuth,
-            tokenUpdatedAt,
-            rotated: result.newPacmToken !== null,
-          });
-          return {
-            updated: true,
-            miguAuth: 'ok',
-            tokenUpdatedAt,
-          };
+        updateMiguToken: async (pacmtoken): Promise<UpdateMiguTokenOutcome> => {
+          try {
+            const result = await miguClient.verifyAndPersistToken(pacmtoken);
+            miguAuth = 'ok';
+            keepalive.startOrReset();
+            logger.info('admin_migu_token_updated', {
+              miguAuth,
+              tokenUpdatedAt: result.savedUpdatedAt,
+              rotated: result.newPacmToken !== null,
+            });
+            return {
+              status: 'ok',
+              miguAuth: 'ok',
+              tokenUpdatedAt: result.savedUpdatedAt,
+            };
+          } catch (error) {
+            if (error instanceof MiguAuthExpiredError) {
+              logger.warn('admin_migu_token_rejected', {
+                code: error.code,
+                statusCode: error.statusCode,
+                reason: error.message,
+              });
+              return {
+                status: 'invalid_token',
+                message: error.message,
+              };
+            }
+            if (error instanceof MiguUpstreamTransientError) {
+              logger.warn('admin_migu_token_upstream_unavailable', {
+                code: error.code,
+                statusCode: error.statusCode,
+                error,
+              });
+              return {
+                status: 'upstream_unavailable',
+              };
+            }
+            throw error;
+          }
         },
-        logger,
       }),
     ],
   });

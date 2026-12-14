@@ -633,4 +633,45 @@ describe('MiguClient', () => {
     expect(onTokenRotated).not.toHaveBeenCalled();
     expect((await store.load())?.migu.pacmtoken).toBe('submitted-token-2');
   });
+
+  it('resolves token provider lazily inside AsyncMutex so queued calls see the latest rotated token', async () => {
+    const store = await makeStore();
+    await store.saveAtomically('token-T1');
+    let currentToken: string | null = 'token-T1';
+    const seenTokens: string[] = [];
+
+    const client = new MiguClient({
+      credentialStore: store,
+      mutex: new AsyncMutex(),
+      timeoutMs: 1000,
+      onTokenPersisted: (saved) => {
+        currentToken = saved.pacmtoken;
+      },
+      sdk: {
+        addSongToMyList: vi.fn().mockImplementation(async (token: string) => {
+          seenTokens.push(`add:${token}`);
+          await new Promise((resolve) => setTimeout(resolve, 30));
+          return {
+            data: { code: '000000', data: { musicListId: '237996173', successNum: '1' } },
+            newPacmToken: 'token-T2',
+          };
+        }),
+        queryUserInfo: vi.fn().mockImplementation(async (token: string) => {
+          seenTokens.push(`query:${token}`);
+          if (token === 'token-T1') {
+            return { data: { code: '850001', info: 'stale token' }, newPacmToken: '' };
+          }
+          return { data: { code: '000000', info: 'ok' }, newPacmToken: '' };
+        }),
+      },
+    });
+
+    await Promise.all([
+      client.addSongToMyList(() => currentToken, '237996173', ['600547019230000001']),
+      client.queryUserInfo(() => currentToken),
+    ]);
+
+    expect(seenTokens).toEqual(['add:token-T1', 'query:token-T2']);
+    expect(currentToken).toBe('token-T2');
+  });
 });
