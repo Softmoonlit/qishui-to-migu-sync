@@ -40,16 +40,8 @@ export interface SyncWorkerOptions {
 
 type AbortStatus = 'aborted_auth_expired' | 'aborted_shutdown';
 
-type TrackAttemptOutcome =
-  | { kind: 'ok'; result: CatalogMatchResult }
-  | { kind: 'failed' }
-  | { kind: 'aborted'; status: AbortStatus };
-
-type ChunkAttemptOutcome =
-  | {
-      kind: 'ok';
-      result: Pick<AddSongToMyListResult, 'successNum' | 'fail2RepeatContentIdList'>;
-    }
+type AttemptOutcome<T> =
+  | { kind: 'ok'; result: T }
   | { kind: 'failed' }
   | { kind: 'aborted'; status: AbortStatus };
 
@@ -100,11 +92,21 @@ export class SyncWorker {
     return null;
   }
 
-  private async matchTrackWithRetry(
-    batchId: string,
-    track: SourceTrack,
-  ): Promise<TrackAttemptOutcome> {
-    const maxAttempts = 1 + TRACK_RETRY_DELAYS_MS.length;
+  private async sleepUnlessAborted(ms: number): Promise<AbortStatus | null> {
+    const abortStatus = this.checkAbortStatus();
+    if (abortStatus !== null) {
+      return abortStatus;
+    }
+    await this.sleep(ms);
+    return null;
+  }
+
+  private async runWithTransientRetry<T>(params: {
+    retryDelaysMs: readonly number[];
+    operation: () => Promise<T>;
+    onNonRetryableOrExhausted: (error: unknown, attempts: number) => AttemptOutcome<T>;
+  }): Promise<AttemptOutcome<T>> {
+    const maxAttempts = 1 + params.retryDelaysMs.length;
 
     for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
       const abortStatus = this.checkAbortStatus();
@@ -113,51 +115,53 @@ export class SyncWorker {
       }
 
       try {
-        const result = await this.matcher.matchTrack(track);
+        const result = await params.operation();
         return { kind: 'ok', result };
       } catch (error) {
-        const canRetry =
-          error instanceof MiguUpstreamTransientError && attempt < TRACK_RETRY_DELAYS_MS.length;
-        if (canRetry) {
-          const delayMs = TRACK_RETRY_DELAYS_MS[attempt]!;
-          const preSleepAbort = this.checkAbortStatus();
+        const delayMs = params.retryDelaysMs[attempt];
+        if (error instanceof MiguUpstreamTransientError && delayMs !== undefined) {
+          const preSleepAbort = await this.sleepUnlessAborted(delayMs);
           if (preSleepAbort !== null) {
             return { kind: 'aborted', status: preSleepAbort };
           }
-          await this.sleep(delayMs);
           continue;
         }
 
-        this.logger.warn('track_match_failed', {
-          batchId,
-          title: track.title,
-          attempts: attempt + 1,
-          error,
-        });
-        return { kind: 'failed' };
+        return params.onNonRetryableOrExhausted(error, attempt + 1);
       }
     }
 
     return { kind: 'failed' };
   }
 
-  private async addChunkWithRetry(
+  private matchTrackWithRetry(
+    batchId: string,
+    track: SourceTrack,
+  ): Promise<AttemptOutcome<CatalogMatchResult>> {
+    return this.runWithTransientRetry({
+      retryDelaysMs: TRACK_RETRY_DELAYS_MS,
+      operation: () => this.matcher.matchTrack(track),
+      onNonRetryableOrExhausted: (error, attempts) => {
+        this.logger.warn('track_match_failed', {
+          batchId,
+          title: track.title,
+          attempts,
+          error,
+        });
+        return { kind: 'failed' };
+      },
+    });
+  }
+
+  private addChunkWithRetry(
     batchId: string,
     chunkIndex: number,
     chunk: readonly string[],
-  ): Promise<ChunkAttemptOutcome> {
-    const maxAttempts = 1 + CHUNK_RETRY_DELAYS_MS.length;
-
-    for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
-      const abortStatus = this.checkAbortStatus();
-      if (abortStatus !== null) {
-        return { kind: 'aborted', status: abortStatus };
-      }
-
-      try {
-        const result = await this.addSongToMyList(this.targetPlaylistId, chunk);
-        return { kind: 'ok', result };
-      } catch (error) {
+  ): Promise<AttemptOutcome<Pick<AddSongToMyListResult, 'successNum' | 'fail2RepeatContentIdList'>>> {
+    return this.runWithTransientRetry({
+      retryDelaysMs: CHUNK_RETRY_DELAYS_MS,
+      operation: () => this.addSongToMyList(this.targetPlaylistId, chunk),
+      onNonRetryableOrExhausted: (error, attempts) => {
         if (error instanceof MiguAuthExpiredError) {
           this.onAuthExpired?.(error);
           this.logger.error('batch_aborted_auth_expired', {
@@ -171,30 +175,16 @@ export class SyncWorker {
           return { kind: 'aborted', status: 'aborted_auth_expired' };
         }
 
-        const canRetry =
-          error instanceof MiguUpstreamTransientError && attempt < CHUNK_RETRY_DELAYS_MS.length;
-        if (canRetry) {
-          const delayMs = CHUNK_RETRY_DELAYS_MS[attempt]!;
-          const preSleepAbort = this.checkAbortStatus();
-          if (preSleepAbort !== null) {
-            return { kind: 'aborted', status: preSleepAbort };
-          }
-          await this.sleep(delayMs);
-          continue;
-        }
-
         this.logger.error('chunk_add_failed', {
           batchId,
           chunkIndex,
           chunkSize: chunk.length,
-          attempts: attempt + 1,
+          attempts,
           error,
         });
         return { kind: 'failed' };
-      }
-    }
-
-    return { kind: 'failed' };
+      },
+    });
   }
 
   async processBatch(batch: SyncBatch): Promise<BatchProcessResult> {
@@ -205,8 +195,7 @@ export class SyncWorker {
     const uniqueContentIds: string[] = [];
     const seenContentIds = new Set<string>();
 
-    for (let i = 0; i < batch.tracks.length; i += 1) {
-      const track = batch.tracks[i]!;
+    for (const [index, track] of batch.tracks.entries()) {
       const outcome = await this.matchTrackWithRetry(batch.batchId, track);
 
       if (outcome.kind === 'aborted') {
@@ -223,12 +212,11 @@ export class SyncWorker {
         unmatchedCount += 1;
       }
 
-      if (i < batch.tracks.length - 1) {
-        const abortStatus = this.checkAbortStatus();
+      if (index < batch.tracks.length - 1) {
+        const abortStatus = await this.sleepUnlessAborted(computeTrackThrottleMs(this.random));
         if (abortStatus !== null) {
           return { status: abortStatus };
         }
-        await this.sleep(computeTrackThrottleMs(this.random));
       }
     }
 
@@ -251,11 +239,10 @@ export class SyncWorker {
       }
 
       if (chunkIndex < totalChunks - 1) {
-        const abortStatus = this.checkAbortStatus();
+        const abortStatus = await this.sleepUnlessAborted(CHUNK_THROTTLE_MS);
         if (abortStatus !== null) {
           return { status: abortStatus };
         }
-        await this.sleep(CHUNK_THROTTLE_MS);
       }
     }
 
