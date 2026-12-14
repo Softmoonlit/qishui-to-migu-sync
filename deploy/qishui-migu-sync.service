@@ -5,11 +5,11 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-User=kilome
-WorkingDirectory=/home/kilome/projects/1111
-EnvironmentFile=/home/kilome/projects/1111/.env
-ExecStartPre=/usr/bin/env node /home/kilome/projects/1111/scripts/check-deps.mjs
-ExecStart=/usr/bin/env node /home/kilome/projects/1111/dist/index.js
+User=root
+WorkingDirectory=/opt/qishui-to-migu-sync
+EnvironmentFile=/opt/qishui-to-migu-sync/.env
+ExecStartPre=/usr/bin/env node /opt/qishui-to-migu-sync/scripts/check-deps.mjs
+ExecStart=/usr/bin/env node /opt/qishui-to-migu-sync/dist/index.js
 Restart=on-failure
 RestartSec=5
 TimeoutStopSec=20

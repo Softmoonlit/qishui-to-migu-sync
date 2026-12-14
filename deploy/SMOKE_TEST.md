@@ -10,7 +10,7 @@
    ```
 2. **构建并校验本服务**
    ```bash
-   cd /home/kilome/projects/1111
+   cd /opt/qishui-to-migu-sync
    pnpm install
    pnpm run check:deps
    pnpm run build
