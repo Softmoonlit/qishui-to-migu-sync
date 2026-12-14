@@ -557,4 +557,80 @@ describe('MiguClient', () => {
       transientClient.addSongToMyList('token-v1', '237996173', ['600547019230000001']),
     ).rejects.toThrow(UpstreamTimeoutError);
   });
+
+  it('verifyAndPersistToken persists newPacmToken or input token once inside mutex and leaves credentials untouched on failure', async () => {
+    const store = await makeStore();
+    await store.saveAtomically('initial-old-token');
+    const onTokenRotated = vi.fn();
+
+    const saveSpy = vi.spyOn(store, 'saveAtomically');
+
+    // Case 1: upstream returns newPacmToken -> persists newPacmToken once
+    const clientWithRotated = new MiguClient({
+      credentialStore: store,
+      mutex: new AsyncMutex(),
+      timeoutMs: 1000,
+      sdk: {
+        queryUserInfo: vi.fn().mockResolvedValue({
+          data: { code: '000000', info: 'ok' },
+          newPacmToken: 'upstream-rotated-token',
+        }),
+      },
+      onTokenRotated,
+    });
+
+    const rotatedRes = await clientWithRotated.verifyAndPersistToken('submitted-token-1');
+    expect(rotatedRes.effectivePacmToken).toBe('upstream-rotated-token');
+    expect(rotatedRes.savedUpdatedAt).toBeTruthy();
+    expect(saveSpy).toHaveBeenCalledTimes(1);
+    expect(onTokenRotated).toHaveBeenCalledTimes(1);
+    expect(onTokenRotated).toHaveBeenCalledWith(rotatedRes.savedUpdatedAt);
+    expect((await store.load())?.migu.pacmtoken).toBe('upstream-rotated-token');
+
+    // Case 2: upstream returns empty newPacmToken -> persists submitted token once
+    saveSpy.mockClear();
+    onTokenRotated.mockClear();
+    const clientWithoutRotated = new MiguClient({
+      credentialStore: store,
+      mutex: new AsyncMutex(),
+      timeoutMs: 1000,
+      sdk: {
+        queryUserInfo: vi.fn().mockResolvedValue({
+          data: { code: '000000', info: 'ok' },
+          newPacmToken: '',
+        }),
+      },
+      onTokenRotated,
+    });
+
+    const fallbackRes = await clientWithoutRotated.verifyAndPersistToken('submitted-token-2');
+    expect(fallbackRes.effectivePacmToken).toBe('submitted-token-2');
+    expect(fallbackRes.savedUpdatedAt).toBeTruthy();
+    expect(saveSpy).toHaveBeenCalledTimes(1);
+    expect(onTokenRotated).toHaveBeenCalledTimes(1);
+    expect(onTokenRotated).toHaveBeenCalledWith(fallbackRes.savedUpdatedAt);
+    expect((await store.load())?.migu.pacmtoken).toBe('submitted-token-2');
+
+    // Case 3: auth expired or transient failure -> throws and does not overwrite credentials
+    saveSpy.mockClear();
+    onTokenRotated.mockClear();
+    const invalidClient = new MiguClient({
+      credentialStore: store,
+      mutex: new AsyncMutex(),
+      timeoutMs: 1000,
+      sdk: {
+        queryUserInfo: vi.fn().mockResolvedValue({
+          data: { code: '850001', info: '未登录' },
+          newPacmToken: '',
+        }),
+      },
+      onTokenRotated,
+    });
+    await expect(invalidClient.verifyAndPersistToken('bad-token')).rejects.toThrow(
+      MiguAuthExpiredError,
+    );
+    expect(saveSpy).not.toHaveBeenCalled();
+    expect(onTokenRotated).not.toHaveBeenCalled();
+    expect((await store.load())?.migu.pacmtoken).toBe('submitted-token-2');
+  });
 });

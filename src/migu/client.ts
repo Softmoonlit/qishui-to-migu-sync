@@ -39,6 +39,11 @@ export interface QueryUserInfoResult {
   savedUpdatedAt: string | null;
 }
 
+export interface VerifyAndPersistTokenResult extends QueryUserInfoResult {
+  effectivePacmToken: string;
+  savedUpdatedAt: string;
+}
+
 export interface AddSongToMyListResult {
   code: string;
   info: string | undefined;
@@ -403,6 +408,7 @@ export class MiguClient {
   private async invokeUserScoped(
     operation: string,
     fn: () => Promise<RawUserScopedResponse>,
+    fallbackPersistToken?: string,
   ): Promise<{
     code: string;
     info: string | undefined;
@@ -452,9 +458,10 @@ export class MiguClient {
           ? raw.newPacmToken.trim()
           : null;
 
+      const tokenToPersist = rotatedToken ?? fallbackPersistToken ?? null;
       let savedUpdatedAt: string | null = null;
-      if (rotatedToken !== null) {
-        const saved = await this.credentialStore.saveAtomically(rotatedToken);
+      if (tokenToPersist !== null) {
+        const saved = await this.credentialStore.saveAtomically(tokenToPersist);
         savedUpdatedAt = saved.updatedAt;
         this.onTokenRotated?.(saved.updatedAt);
       }
@@ -479,6 +486,25 @@ export class MiguClient {
       userInfoItem: res.data.userInfoItem,
       newPacmToken: res.newPacmToken,
       savedUpdatedAt: res.savedUpdatedAt,
+    };
+  }
+
+  async verifyAndPersistToken(pacmtoken: string): Promise<VerifyAndPersistTokenResult> {
+    const trimmed = pacmtoken.trim();
+    const res = await this.invokeUserScoped(
+      'queryUserInfo',
+      () => this.sdk.queryUserInfo(trimmed),
+      trimmed,
+    );
+    const effectivePacmToken = res.newPacmToken ?? trimmed;
+    const savedUpdatedAt = res.savedUpdatedAt ?? new Date().toISOString();
+    return {
+      code: res.code,
+      info: res.info,
+      userInfoItem: res.data.userInfoItem,
+      newPacmToken: res.newPacmToken,
+      effectivePacmToken,
+      savedUpdatedAt,
     };
   }
 
