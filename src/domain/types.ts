@@ -79,3 +79,15 @@ export interface BatchCompletionSummary {
   repeatSkippedCount: number;
   durationMs: number;
 }
+
+export type BatchProcessResult =
+  | {
+      status: 'completed';
+      summary: BatchCompletionSummary;
+    }
+  | {
+      status: 'aborted_auth_expired';
+    }
+  | {
+      status: 'aborted_shutdown';
+    };

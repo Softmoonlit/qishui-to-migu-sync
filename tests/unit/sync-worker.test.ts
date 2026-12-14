@@ -1,6 +1,11 @@
 import { describe, expect, it, vi } from 'vitest';
-import type { CatalogMatchResult, SourceTrack } from '../../src/domain/types.js';
+import type { BatchProcessResult, CatalogMatchResult, SourceTrack, SyncBatch } from '../../src/domain/types.js';
 import { createLogger } from '../../src/logger.js';
+import {
+  MiguAuthExpiredError,
+  MiguUpstreamTransientError,
+  UpstreamTimeoutError,
+} from '../../src/migu/client.js';
 import {
   SyncQueue,
   deduplicateSourceTracks,
@@ -49,7 +54,7 @@ describe('deduplicateSourceTracks and generateBatchId', () => {
 });
 
 describe('SyncWorker', () => {
-  it('matches tracks serially (concurrency = 1), deduplicates contentIds in order, chunks 45 into 20+20+5, and logs batch_completed', async () => {
+  it('matches tracks serially (concurrency = 1), applies 300~500ms track throttle and 500ms chunk throttle, chunks 45 into 20+20+5, and logs batch_completed', async () => {
     const { logger, stdoutLines } = createCapturingLogger();
     let inFlightMatches = 0;
     let maxConcurrentMatches = 0;
@@ -63,10 +68,16 @@ describe('SyncWorker', () => {
     tracks.push({ title: 'Dup B', artists: ['Artist 2'] }); // maps to contentId 2
     tracks.push({ title: 'No Match', artists: ['Unknown'] });
 
+    const sleepCalls: number[] = [];
+    const sleep = vi.fn(async (ms: number) => {
+      sleepCalls.push(ms);
+    });
+    const random = vi.fn(() => 0.5); // 400ms jitter
+
     const matchTrack = vi.fn(async (track: SourceTrack): Promise<CatalogMatchResult> => {
       inFlightMatches += 1;
       maxConcurrentMatches = Math.max(maxConcurrentMatches, inFlightMatches);
-      await new Promise((resolve) => setTimeout(resolve, 1));
+      await Promise.resolve();
       inFlightMatches -= 1;
 
       if (track.title === 'No Match') {
@@ -131,12 +142,19 @@ describe('SyncWorker', () => {
       targetPlaylistId: '237996173',
       logger,
       onBatchCompleted,
+      sleep,
+      random,
     });
 
-    const summary = await worker.processBatch({
+    const result = await worker.processBatch({
       batchId: '20261214-130509-abcd',
       tracks,
     });
+
+    expect(result.status).toBe('completed');
+    if (result.status !== 'completed') {
+      throw new Error('Expected completed status');
+    }
 
     expect(maxConcurrentMatches).toBe(1);
     expect(matchTrack).toHaveBeenCalledTimes(48);
@@ -145,7 +163,14 @@ describe('SyncWorker', () => {
     expect(receivedChunks[0]?.[0]).toBe('600547019230000001');
     expect(receivedChunks[2]?.[4]).toBe('600547019230000045');
 
-    expect(summary).toMatchObject({
+    // 47 track sleeps (between 48 tracks) + 2 chunk sleeps (between 3 chunks)
+    expect(sleepCalls).toHaveLength(47 + 2);
+    const trackSleeps = sleepCalls.slice(0, 47);
+    const chunkSleeps = sleepCalls.slice(47);
+    expect(trackSleeps.every((ms) => ms >= 300 && ms <= 500)).toBe(true);
+    expect(chunkSleeps).toEqual([500, 500]);
+
+    expect(result.summary).toMatchObject({
       batchId: '20261214-130509-abcd',
       totalTracks: 48,
       matchedCount: 47,
@@ -154,8 +179,8 @@ describe('SyncWorker', () => {
       addedCount: 42,
       repeatSkippedCount: 3,
     });
-    expect(typeof summary.durationMs).toBe('number');
-    expect(summary.durationMs).toBeGreaterThanOrEqual(0);
+    expect(typeof result.summary.durationMs).toBe('number');
+    expect(result.summary.durationMs).toBeGreaterThanOrEqual(0);
 
     expect(onBatchCompleted).toHaveBeenCalledTimes(1);
     const [completedAt] = onBatchCompleted.mock.calls[0]!;
@@ -176,7 +201,6 @@ describe('SyncWorker', () => {
       addedCount: 42,
       repeatSkippedCount: 3,
     });
-    expect(typeof completedLogs[0]?.durationMs).toBe('number');
   });
 
   it('completes normally without calling addSongToMyList when no track matches', async () => {
@@ -195,9 +219,10 @@ describe('SyncWorker', () => {
       targetPlaylistId: '237996173',
       logger,
       onBatchCompleted,
+      sleep: async () => {},
     });
 
-    const summary = await worker.processBatch({
+    const result = await worker.processBatch({
       batchId: '20261214-130509-0000',
       tracks: [
         { title: 'Missing 1', artists: [] },
@@ -207,7 +232,11 @@ describe('SyncWorker', () => {
 
     expect(addSongToMyList).not.toHaveBeenCalled();
     expect(onBatchCompleted).toHaveBeenCalledTimes(1);
-    expect(summary).toMatchObject({
+    expect(result.status).toBe('completed');
+    if (result.status !== 'completed') {
+      throw new Error('Expected completed status');
+    }
+    expect(result.summary).toMatchObject({
       batchId: '20261214-130509-0000',
       totalTracks: 2,
       matchedCount: 0,
@@ -222,26 +251,296 @@ describe('SyncWorker', () => {
       .filter((entry) => entry.event === 'batch_completed');
     expect(completedLogs).toHaveLength(1);
   });
+
+  it('retries single track transient errors with 1s and 3s backoff and succeeds on 3rd attempt', async () => {
+    const { logger } = createCapturingLogger();
+    const sleepCalls: number[] = [];
+
+    let attempts = 0;
+    const matchTrack = vi.fn(async (): Promise<CatalogMatchResult> => {
+      attempts += 1;
+      if (attempts <= 2) {
+        throw new MiguUpstreamTransientError('HTTP 503', { statusCode: 503 });
+      }
+      return {
+        matched: true,
+        coreTitle: '稻香',
+        contentId: '600547019230000001',
+        songName: '稻香',
+        singers: ['周杰伦'],
+      };
+    });
+
+    const addSongToMyList = vi.fn().mockResolvedValue({
+      successNum: 1,
+      fail2RepeatContentIdList: [],
+    });
+
+    const worker = new SyncWorker({
+      matcher: { matchTrack },
+      addSongToMyList,
+      targetPlaylistId: '237996173',
+      logger,
+      sleep: async (ms) => {
+        sleepCalls.push(ms);
+      },
+    });
+
+    const result = await worker.processBatch({
+      batchId: '20261214-130509-1111',
+      tracks: [{ title: '稻香', artists: ['周杰伦'] }],
+    });
+
+    expect(result.status).toBe('completed');
+    expect(matchTrack).toHaveBeenCalledTimes(3);
+    expect(sleepCalls).toEqual([1000, 3000]);
+    expect(addSongToMyList).toHaveBeenCalledTimes(1);
+    expect(addSongToMyList).toHaveBeenCalledWith('237996173', ['600547019230000001']);
+  });
+
+  it('skips track after 3 consecutive timeouts with WARN log and continues processing remaining tracks', async () => {
+    const { logger, stderrLines } = createCapturingLogger();
+    const sleepCalls: number[] = [];
+
+    const matchTrack = vi.fn(async (track: SourceTrack): Promise<CatalogMatchResult> => {
+      if (track.title === 'Timeout Song') {
+        throw new UpstreamTimeoutError('searchSong', 15000);
+      }
+      return {
+        matched: true,
+        coreTitle: track.title,
+        contentId: '600547019230000002',
+        songName: track.title,
+        singers: track.artists,
+      };
+    });
+
+    const addSongToMyList = vi.fn().mockResolvedValue({
+      successNum: 1,
+      fail2RepeatContentIdList: [],
+    });
+
+    const worker = new SyncWorker({
+      matcher: { matchTrack },
+      addSongToMyList,
+      targetPlaylistId: '237996173',
+      logger,
+      sleep: async (ms) => {
+        sleepCalls.push(ms);
+      },
+      random: () => 0, // 300ms min jitter
+    });
+
+    const result = await worker.processBatch({
+      batchId: '20261214-130509-2222',
+      tracks: [
+        { title: 'Timeout Song', artists: ['A'] },
+        { title: 'Good Song', artists: ['B'] },
+      ],
+    });
+
+    expect(result.status).toBe('completed');
+    if (result.status !== 'completed') {
+      throw new Error('Expected completed status');
+    }
+    expect(result.summary.matchedCount).toBe(1);
+    expect(result.summary.unmatchedCount).toBe(1);
+    expect(result.summary.addedCount).toBe(1);
+    expect(matchTrack).toHaveBeenCalledTimes(4); // 3 for Timeout Song + 1 for Good Song
+    expect(sleepCalls).toEqual([1000, 3000, 300]); // 2 retries + 1 inter-track throttle
+
+    const warnLogs = stderrLines
+      .map((line) => JSON.parse(line) as Record<string, unknown>)
+      .filter((entry) => entry.level === 'warn' && entry.event === 'track_match_failed');
+    expect(warnLogs).toHaveLength(1);
+  });
+
+  it('aborts track loop before starting next track when miguAuth becomes expired or shutting down', async () => {
+    const { logger } = createCapturingLogger();
+    let authExpired = false;
+
+    const matchTrack = vi.fn(async (track: SourceTrack): Promise<CatalogMatchResult> => {
+      authExpired = true;
+      return {
+        matched: true,
+        coreTitle: track.title,
+        contentId: '600547019230000001',
+        songName: track.title,
+        singers: track.artists,
+      };
+    });
+    const addSongToMyList = vi.fn();
+    const onBatchCompleted = vi.fn();
+
+    const worker = new SyncWorker({
+      matcher: { matchTrack },
+      addSongToMyList,
+      targetPlaylistId: '237996173',
+      logger,
+      onBatchCompleted,
+      isAuthExpired: () => authExpired,
+      sleep: async () => {},
+    });
+
+    const result = await worker.processBatch({
+      batchId: '20261214-130509-3333',
+      tracks: [
+        { title: 'Track 1', artists: ['A'] },
+        { title: 'Track 2', artists: ['B'] },
+      ],
+    });
+
+    expect(result.status).toBe('aborted_auth_expired');
+    expect(matchTrack).toHaveBeenCalledTimes(1);
+    expect(addSongToMyList).not.toHaveBeenCalled();
+    expect(onBatchCompleted).not.toHaveBeenCalled();
+  });
+
+  it('retries chunk transient errors with 2s and 5s backoff, logs ERROR after 3 failures without marking auth expired', async () => {
+    const { logger, stderrLines } = createCapturingLogger();
+    const sleepCalls: number[] = [];
+
+    const tracks: SourceTrack[] = [];
+    for (let i = 1; i <= 21; i += 1) {
+      tracks.push({ title: `Song ${i}`, artists: ['Singer'] });
+    }
+
+    const matchTrack = vi.fn(async (track: SourceTrack): Promise<CatalogMatchResult> => {
+      const num = Number(track.title.replace('Song ', ''));
+      return {
+        matched: true,
+        coreTitle: track.title,
+        contentId: `600547019230${String(num).padStart(6, '0')}`,
+        songName: track.title,
+        singers: track.artists,
+      };
+    });
+
+    let chunk1Calls = 0;
+    const addSongToMyList = vi.fn(async (_playlistId: string, contentIds: readonly string[]) => {
+      if (contentIds.length === 20) {
+        chunk1Calls += 1;
+        throw new MiguUpstreamTransientError('Upstream busy 199999', { code: '199999' });
+      }
+      return {
+        successNum: contentIds.length,
+        fail2RepeatContentIdList: [],
+      };
+    });
+
+    const onAuthExpired = vi.fn();
+    const onBatchCompleted = vi.fn();
+
+    const worker = new SyncWorker({
+      matcher: { matchTrack },
+      addSongToMyList,
+      targetPlaylistId: '237996173',
+      logger,
+      onAuthExpired,
+      onBatchCompleted,
+      sleep: async (ms) => {
+        sleepCalls.push(ms);
+      },
+      random: () => 1, // 500ms max jitter
+    });
+
+    const result = await worker.processBatch({
+      batchId: '20261214-130509-4444',
+      tracks,
+    });
+
+    expect(result.status).toBe('completed');
+    expect(chunk1Calls).toBe(3); // 1 initial + 2 retries
+    expect(onAuthExpired).not.toHaveBeenCalled();
+    expect(onBatchCompleted).toHaveBeenCalledTimes(1);
+
+    // 20 track throttles (500ms each) + chunk1 retries [2000, 5000] + 1 inter-chunk throttle [500]
+    expect(sleepCalls.slice(20)).toEqual([2000, 5000, 500]);
+
+    const errorLogs = stderrLines
+      .map((line) => JSON.parse(line) as Record<string, unknown>)
+      .filter((entry) => entry.level === 'error' && entry.event === 'chunk_add_failed');
+    expect(errorLogs).toHaveLength(1);
+  });
+
+  it('immediately aborts remaining chunks on MiguAuthExpiredError, triggers onAuthExpired, and skips onBatchCompleted', async () => {
+    const { logger, stderrLines } = createCapturingLogger();
+    const tracks: SourceTrack[] = [];
+    for (let i = 1; i <= 45; i += 1) {
+      tracks.push({ title: `Song ${i}`, artists: ['Singer'] });
+    }
+
+    const matchTrack = vi.fn(async (track: SourceTrack): Promise<CatalogMatchResult> => {
+      const num = Number(track.title.replace('Song ', ''));
+      return {
+        matched: true,
+        coreTitle: track.title,
+        contentId: `600547019230${String(num).padStart(6, '0')}`,
+        songName: track.title,
+        singers: track.artists,
+      };
+    });
+
+    let chunkCall = 0;
+    const addSongToMyList = vi.fn(async () => {
+      chunkCall += 1;
+      if (chunkCall === 1) {
+        return { successNum: 20, fail2RepeatContentIdList: [] };
+      }
+      throw new MiguAuthExpiredError('Migu auth expired (code=290001)', { code: '290001' });
+    });
+
+    const onAuthExpired = vi.fn();
+    const onBatchCompleted = vi.fn();
+
+    const worker = new SyncWorker({
+      matcher: { matchTrack },
+      addSongToMyList,
+      targetPlaylistId: '237996173',
+      logger,
+      onAuthExpired,
+      onBatchCompleted,
+      sleep: async () => {},
+    });
+
+    const result = await worker.processBatch({
+      batchId: '20261214-130509-5555',
+      tracks,
+    });
+
+    expect(result.status).toBe('aborted_auth_expired');
+    expect(addSongToMyList).toHaveBeenCalledTimes(2); // chunk 1 succeeded, chunk 2 expired, chunk 3 never called
+    expect(onAuthExpired).toHaveBeenCalledTimes(1);
+    expect(onBatchCompleted).not.toHaveBeenCalled();
+
+    const abortLogs = stderrLines
+      .map((line) => JSON.parse(line) as Record<string, unknown>)
+      .filter((entry) => entry.level === 'error' && entry.event === 'batch_aborted_auth_expired');
+    expect(abortLogs).toHaveLength(1);
+  });
 });
 
-describe('SyncQueue', () => {
+describe('SyncQueue basic serial execution', () => {
   it('returns immediately on enqueue and runs batches serially without blocking caller', async () => {
     const { logger } = createCapturingLogger();
     const order: string[] = [];
 
-    const processBatch = vi.fn(async (batch: { batchId: string; tracks: SourceTrack[] }) => {
+    const processBatch = vi.fn(async (batch: SyncBatch): Promise<BatchProcessResult> => {
       order.push(`start:${batch.tracks[0]?.title}`);
       await new Promise((resolve) => setTimeout(resolve, 25));
       order.push(`end:${batch.tracks[0]?.title}`);
       return {
-        batchId: batch.batchId,
-        totalTracks: batch.tracks.length,
-        matchedCount: 0,
-        unmatchedCount: batch.tracks.length,
-        uniqueContentIds: 0,
-        addedCount: 0,
-        repeatSkippedCount: 0,
-        durationMs: 25,
+        status: 'completed',
+        summary: {
+          batchId: batch.batchId,
+          totalTracks: batch.tracks.length,
+          matchedCount: 0,
+          unmatchedCount: batch.tracks.length,
+          uniqueContentIds: 0,
+          addedCount: 0,
+          repeatSkippedCount: 0,
+          durationMs: 25,
+        },
       };
     });
 

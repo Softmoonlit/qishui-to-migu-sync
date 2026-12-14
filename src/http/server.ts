@@ -207,7 +207,7 @@ export function createIngestTracksRoute(options: IngestTracksRouteOptions): Http
       const result = options.enqueueTracks(body.tracks);
       sendJson(res, 202, {
         accepted: true,
-        batchId: result.batchId,
+        ...(result.batchId !== undefined ? { batchId: result.batchId } : {}),
         receivedCount: result.receivedCount,
         skippedDuplicateBatch: result.skippedDuplicateBatch,
       });

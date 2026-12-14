@@ -1,17 +1,26 @@
 import crypto from 'node:crypto';
-import type { SourceTrack, SyncBatch } from '../domain/types.js';
+import type { BatchProcessResult, SourceTrack, SyncBatch } from '../domain/types.js';
 import type { Logger } from '../logger.js';
-import type { SyncWorker } from './worker.js';
+import { computeBatchHash } from './hash.js';
 
 export interface EnqueueResult {
-  batchId: string;
+  batchId?: string;
   receivedCount: number;
   skippedDuplicateBatch: boolean;
 }
 
+export interface SyncBatchProcessor {
+  processBatch(batch: SyncBatch): Promise<BatchProcessResult>;
+}
+
 export interface SyncQueueOptions {
-  worker: Pick<SyncWorker, 'processBatch'>;
+  worker: SyncBatchProcessor;
   logger: Logger;
+  isShuttingDown?: () => boolean;
+}
+
+interface QueuedBatch extends SyncBatch {
+  hash: string;
 }
 
 function normalizeTrackField(value: string): string {
@@ -62,32 +71,54 @@ export function generateBatchId(now: Date = new Date()): string {
 }
 
 export class SyncQueue {
-  private readonly worker: Pick<SyncWorker, 'processBatch'>;
+  private readonly worker: SyncBatchProcessor;
   private readonly logger: Logger;
-  private tail: Promise<void> = Promise.resolve();
+  private readonly isShuttingDown: () => boolean;
+  private activeBatch: QueuedBatch | null = null;
+  private pendingBatch: QueuedBatch | null = null;
+  private lastCompletedHash: string | null = null;
+  private drainPromise: Promise<void> | null = null;
 
   constructor(options: SyncQueueOptions) {
     this.worker = options.worker;
     this.logger = options.logger;
+    this.isShuttingDown = options.isShuttingDown ?? (() => false);
   }
 
   enqueue(tracks: readonly SourceTrack[]): EnqueueResult {
     const dedupedTracks = deduplicateSourceTracks(tracks);
-    const batch: SyncBatch = {
+    const batchHash = computeBatchHash(dedupedTracks);
+
+    if (
+      batchHash === this.lastCompletedHash ||
+      batchHash === this.activeBatch?.hash ||
+      batchHash === this.pendingBatch?.hash
+    ) {
+      return {
+        receivedCount: tracks.length,
+        skippedDuplicateBatch: true,
+      };
+    }
+
+    const batch: QueuedBatch = {
       batchId: generateBatchId(),
+      hash: batchHash,
       tracks: dedupedTracks,
     };
 
-    this.tail = this.tail.then(async () => {
-      try {
-        await this.worker.processBatch(batch);
-      } catch (error) {
-        this.logger.error('batch_failed', {
-          batchId: batch.batchId,
-          error,
+    if (this.activeBatch === null) {
+      this.activeBatch = batch;
+      this.drainPromise = Promise.resolve().then(() => this.drainLoop());
+    } else {
+      if (this.pendingBatch !== null) {
+        this.logger.info('batch_pending_replaced', {
+          activeBatchId: this.activeBatch.batchId,
+          replacedBatchId: this.pendingBatch.batchId,
+          newBatchId: batch.batchId,
         });
       }
-    });
+      this.pendingBatch = batch;
+    }
 
     return {
       batchId: batch.batchId,
@@ -96,7 +127,58 @@ export class SyncQueue {
     };
   }
 
+  clearPending(): void {
+    this.pendingBatch = null;
+  }
+
   async waitForIdle(): Promise<void> {
-    await this.tail;
+    while (this.drainPromise !== null) {
+      await this.drainPromise;
+    }
+  }
+
+  private async drainLoop(): Promise<void> {
+    try {
+      while (this.activeBatch !== null) {
+        const current = this.activeBatch;
+        let result: BatchProcessResult;
+        try {
+          result = await this.worker.processBatch({
+            batchId: current.batchId,
+            tracks: current.tracks,
+          });
+        } catch (error) {
+          this.logger.error('batch_failed', {
+            batchId: current.batchId,
+            error,
+          });
+          this.activeBatch = null;
+          this.promotePendingIfReady();
+          continue;
+        }
+
+        if (result.status === 'completed') {
+          this.lastCompletedHash = current.hash;
+          this.activeBatch = null;
+          this.promotePendingIfReady();
+          continue;
+        }
+
+        // aborted_auth_expired / aborted_shutdown:
+        // preserve lastCompletedHash and clear pendingBatch
+        this.activeBatch = null;
+        this.pendingBatch = null;
+        break;
+      }
+    } finally {
+      this.drainPromise = null;
+    }
+  }
+
+  private promotePendingIfReady(): void {
+    if (this.pendingBatch !== null && !this.isShuttingDown()) {
+      this.activeBatch = this.pendingBatch;
+      this.pendingBatch = null;
+    }
   }
 }

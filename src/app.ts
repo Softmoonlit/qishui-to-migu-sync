@@ -12,12 +12,15 @@ import {
   type MiguSdkAdapter,
 } from './migu/client.js';
 import { SyncQueue } from './sync/queue.js';
-import { SyncWorker } from './sync/worker.js';
+import { SyncWorker, type SleepFn } from './sync/worker.js';
 
 export interface StartServiceOptions {
   config: AppConfig;
   logger: Logger;
   sdk?: Partial<MiguSdkAdapter>;
+  sleep?: SleepFn;
+  random?: () => number;
+  onPauseKeepalive?: () => void;
 }
 
 export interface RunningService {
@@ -35,6 +38,7 @@ export async function startService(options: StartServiceOptions): Promise<Runnin
   let currentPacmToken: string | null = null;
   let tokenUpdatedAt: string | null = null;
   let lastSyncAt: string | null = null;
+  let shuttingDown = false;
 
   const credentialStore = new CredentialStore(config.credentialsPath, logger);
   const mutex = new AsyncMutex();
@@ -106,10 +110,20 @@ export async function startService(options: StartServiceOptions): Promise<Runnin
     onBatchCompleted: (completedAt) => {
       lastSyncAt = completedAt;
     },
+    isAuthExpired: () => miguAuth === 'expired',
+    isShuttingDown: () => shuttingDown,
+    onAuthExpired: () => {
+      miguAuth = 'expired';
+      currentPacmToken = null;
+      options.onPauseKeepalive?.();
+    },
+    sleep: options.sleep,
+    random: options.random,
   });
   const syncQueue = new SyncQueue({
     worker: syncWorker,
     logger,
+    isShuttingDown: () => shuttingDown,
   });
 
   const getHealth = (): HealthSnapshot => ({
@@ -164,6 +178,8 @@ export async function startService(options: StartServiceOptions): Promise<Runnin
     waitForIdle: () => syncQueue.waitForIdle(),
     stop: () =>
       new Promise<void>((resolve, reject) => {
+        shuttingDown = true;
+        syncQueue.clearPending();
         server.close((err) => {
           if (err) {
             reject(err);

@@ -311,6 +311,7 @@ describe('POST /api/v1/ingest/tracks end-to-end integration', () => {
     const service = await startService({
       config: createConfig(credPath),
       logger,
+      sleep: async () => {},
       sdk: {
         queryUserInfo: vi.fn().mockResolvedValue({
           data: { code: '000000', info: 'ok' },
@@ -409,5 +410,398 @@ describe('POST /api/v1/ingest/tracks end-to-end integration', () => {
     expect(allLogs).not.toContain(INGEST_TOKEN);
     expect(allLogs).not.toContain(INITIAL_PACM_TOKEN);
     expect(allLogs).not.toContain(ROTATED_PACM_TOKEN);
+  });
+
+  it('skips duplicate snapshot (even reordered) after completion and preserves lastCompletedHash across empty reports', async () => {
+    const dir = await makeTempDir();
+    const credPath = path.join(dir, 'credentials.json');
+    await seedCredentials(credPath);
+
+    const logger = createLogger({
+      level: 'debug',
+      format: 'json',
+      stdout: () => {},
+      stderr: () => {},
+    });
+
+    const searchSong: MiguSdkAdapter['searchSong'] = vi.fn(async (text: string) => ({
+      code: '000000',
+      data: {
+        items: [
+          {
+            song: {
+              contentId: text === '稻香' ? '600547019230000001' : '600547019230000002',
+              songName: text,
+              singerList: [{ name: '周杰伦' }],
+              playNumDesc: '1.0亿',
+            },
+          },
+        ],
+      },
+    }));
+
+    const checkCanListen: MiguSdkAdapter['checkCanListen'] = vi.fn(async (ids: string) => ({
+      code: '000000',
+      data: {
+        canListenRespItemList: ids.split(',').map((contentId) => ({
+          contentId,
+          canListen: true,
+          limitLength: false,
+        })),
+      },
+    }));
+
+    const addSongToMyList: MiguSdkAdapter['addSongToMyList'] = vi.fn(async (_t, playlistId, ids) => ({
+      data: {
+        code: '000000',
+        info: 'success',
+        data: {
+          musicListId: playlistId,
+          successNum: String(ids.split(',').length),
+          fail2RepeatContentIdList: [],
+          fail2LocalCheckContentIdList: [],
+        },
+      },
+      newPacmToken: '',
+    }));
+
+    const service = await startService({
+      config: createConfig(credPath),
+      logger,
+      sleep: async () => {},
+      sdk: {
+        queryUserInfo: vi.fn().mockResolvedValue({
+          data: { code: '000000', info: 'ok' },
+          newPacmToken: '',
+        }),
+        searchSong,
+        checkCanListen,
+        addSongToMyList,
+      },
+    });
+    runningServices.push(service);
+
+    const headers = {
+      Authorization: `Bearer ${INGEST_TOKEN}`,
+      'Content-Type': 'application/json',
+    };
+
+    const firstRes = await fetch(`${service.baseUrl}/api/v1/ingest/tracks`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        tracks: [
+          { title: '稻香', artists: ['周杰伦'] },
+          { title: '晴天', artists: ['周杰伦'] },
+        ],
+      }),
+    });
+    expect(firstRes.status).toBe(202);
+    expect(await firstRes.json()).toMatchObject({
+      accepted: true,
+      receivedCount: 2,
+      skippedDuplicateBatch: false,
+    });
+    await service.waitForIdle();
+    expect(searchSong).toHaveBeenCalledTimes(2);
+
+    // Empty array does NOT overwrite lastCompletedHash
+    const emptyRes = await fetch(`${service.baseUrl}/api/v1/ingest/tracks`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ tracks: [] }),
+    });
+    expect(emptyRes.status).toBe(202);
+    expect(await emptyRes.json()).toEqual({
+      accepted: true,
+      receivedCount: 0,
+      skippedDuplicateBatch: false,
+    });
+
+    // Reordered duplicate snapshot hits lastCompletedHash -> skippedDuplicateBatch: true
+    const dupRes = await fetch(`${service.baseUrl}/api/v1/ingest/tracks`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        tracks: [
+          { title: '晴天', artists: ['周杰伦'] },
+          { title: '稻香', artists: ['周杰伦'] },
+        ],
+      }),
+    });
+    expect(dupRes.status).toBe(202);
+    expect(await dupRes.json()).toEqual({
+      accepted: true,
+      receivedCount: 2,
+      skippedDuplicateBatch: true,
+    });
+
+    await service.waitForIdle();
+    expect(searchSong).toHaveBeenCalledTimes(2);
+    expect(addSongToMyList).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps only the latest pending snapshot during an active batch and logs batch_pending_replaced', async () => {
+    const dir = await makeTempDir();
+    const credPath = path.join(dir, 'credentials.json');
+    await seedCredentials(credPath);
+
+    const stdoutLogs: string[] = [];
+    const logger = createLogger({
+      level: 'debug',
+      format: 'json',
+      stdout: (line) => stdoutLogs.push(line),
+      stderr: () => {},
+    });
+
+    let releaseFirstSearch!: () => void;
+    const firstSearchGate = new Promise<void>((resolve) => {
+      releaseFirstSearch = resolve;
+    });
+    let firstSearchStarted!: () => void;
+    const firstSearchStartedPromise = new Promise<void>((resolve) => {
+      firstSearchStarted = resolve;
+    });
+
+    const searchedTitles: string[] = [];
+    const searchSong: MiguSdkAdapter['searchSong'] = vi.fn(async (text: string) => {
+      searchedTitles.push(text);
+      if (text === 'Batch 1') {
+        firstSearchStarted();
+        await firstSearchGate;
+      }
+      return {
+        code: '000000',
+        data: { items: [] },
+      };
+    });
+
+    const service = await startService({
+      config: createConfig(credPath),
+      logger,
+      sleep: async () => {},
+      sdk: {
+        queryUserInfo: vi.fn().mockResolvedValue({
+          data: { code: '000000', info: 'ok' },
+          newPacmToken: '',
+        }),
+        searchSong,
+        checkCanListen: vi.fn(),
+        addSongToMyList: vi.fn(),
+      },
+    });
+    runningServices.push(service);
+
+    const headers = {
+      Authorization: `Bearer ${INGEST_TOKEN}`,
+      'Content-Type': 'application/json',
+    };
+
+    await fetch(`${service.baseUrl}/api/v1/ingest/tracks`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ tracks: [{ title: 'Batch 1', artists: ['A'] }] }),
+    });
+    await firstSearchStartedPromise;
+
+    await fetch(`${service.baseUrl}/api/v1/ingest/tracks`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ tracks: [{ title: 'Batch 2', artists: ['B'] }] }),
+    });
+    await fetch(`${service.baseUrl}/api/v1/ingest/tracks`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ tracks: [{ title: 'Batch 3', artists: ['C'] }] }),
+    });
+
+    releaseFirstSearch();
+    await service.waitForIdle();
+
+    expect(searchedTitles).toEqual(['Batch 1', 'Batch 3']);
+    const replacedLogs = stdoutLogs
+      .map((line) => JSON.parse(line) as Record<string, unknown>)
+      .filter((entry) => entry.event === 'batch_pending_replaced');
+    expect(replacedLogs).toHaveLength(1);
+  });
+
+  it('retries transient track failures, skips 3x timed-out track, and aborts remaining chunks on mid-batch auth expiry', async () => {
+    const dir = await makeTempDir();
+    const credPath = path.join(dir, 'credentials.json');
+    await seedCredentials(credPath);
+
+    const stderrLogs: string[] = [];
+    const logger = createLogger({
+      level: 'debug',
+      format: 'json',
+      stdout: () => {},
+      stderr: (line) => stderrLogs.push(line),
+    });
+
+    const sleepCalls: number[] = [];
+    const onPauseKeepalive = vi.fn();
+    let flakyAttempts = 0;
+
+    const searchSong: MiguSdkAdapter['searchSong'] = vi.fn(async (text: string) => {
+      if (text === 'Flaky Song') {
+        flakyAttempts += 1;
+        if (flakyAttempts <= 2) {
+          throw Object.assign(new Error('Service Unavailable'), { response: { status: 503 } });
+        }
+        return {
+          code: '000000',
+          data: {
+            items: [
+              {
+                song: {
+                  contentId: '600547019230999901',
+                  songName: 'Flaky Song',
+                  singerList: [{ name: 'Flaky Singer' }],
+                },
+              },
+            ],
+          },
+        };
+      }
+
+      if (text === 'Always Timeout') {
+        throw Object.assign(new Error('connect ETIMEDOUT'), { code: 'ETIMEDOUT' });
+      }
+
+      const match = /^ChunkSong (\d+)$/.exec(text);
+      const num = match ? Number(match[1]) : 99;
+      return {
+        code: '000000',
+        data: {
+          items: [
+            {
+              song: {
+                contentId: `600547019230${String(num).padStart(6, '0')}`,
+                songName: text,
+                singerList: [{ name: `Singer ${num}` }],
+              },
+            },
+          ],
+        },
+      };
+    });
+
+    const checkCanListen: MiguSdkAdapter['checkCanListen'] = vi.fn(async (ids: string) => ({
+      code: '000000',
+      data: {
+        canListenRespItemList: ids.split(',').map((contentId) => ({
+          contentId,
+          canListen: true,
+          limitLength: false,
+        })),
+      },
+    }));
+
+    let chunkCallCount = 0;
+    const addSongToMyList: MiguSdkAdapter['addSongToMyList'] = vi.fn(
+      async (_token, playlistId, ids) => {
+        chunkCallCount += 1;
+        if (chunkCallCount === 1) {
+          return {
+            data: {
+              code: '000000',
+              info: 'success',
+              data: {
+                musicListId: playlistId,
+                successNum: String(ids.split(',').length),
+                fail2RepeatContentIdList: [],
+                fail2LocalCheckContentIdList: [],
+              },
+            },
+            newPacmToken: '',
+          };
+        }
+        // Chunk 2 returns upstream auth expired code
+        return {
+          data: {
+            code: '290001',
+            info: '未登录或登录超时',
+          },
+          newPacmToken: '',
+        };
+      },
+    );
+
+    const service = await startService({
+      config: createConfig(credPath),
+      logger,
+      sleep: async (ms) => {
+        sleepCalls.push(ms);
+      },
+      random: () => 0.5,
+      onPauseKeepalive,
+      sdk: {
+        queryUserInfo: vi.fn().mockResolvedValue({
+          data: { code: '000000', info: 'ok' },
+          newPacmToken: '',
+        }),
+        searchSong,
+        checkCanListen,
+        addSongToMyList,
+      },
+    });
+    runningServices.push(service);
+
+    // 1 flaky (succeeds on 3rd) + 1 always timeout (skipped) + 40 normal = 41 matched -> 3 chunks (20+20+1)
+    const tracks: Array<{ title: string; artists: string[] }> = [
+      { title: 'Flaky Song', artists: ['Flaky Singer'] },
+      { title: 'Always Timeout', artists: ['Nobody'] },
+    ];
+    for (let i = 1; i <= 40; i += 1) {
+      tracks.push({ title: `ChunkSong ${i}`, artists: [`Singer ${i}`] });
+    }
+
+    const headers = {
+      Authorization: `Bearer ${INGEST_TOKEN}`,
+      'Content-Type': 'application/json',
+    };
+
+    const res = await fetch(`${service.baseUrl}/api/v1/ingest/tracks`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ tracks }),
+    });
+    expect(res.status).toBe(202);
+
+    await service.waitForIdle();
+
+    expect(flakyAttempts).toBe(3);
+    // Chunk 1 succeeded, Chunk 2 returned 290001 -> Chunk 3 MUST NOT be called
+    expect(addSongToMyList).toHaveBeenCalledTimes(2);
+    expect(onPauseKeepalive).toHaveBeenCalledTimes(1);
+
+    // Service transitioned to degraded / miguAuth: expired
+    const healthRes = await fetch(`${service.baseUrl}/healthz`);
+    expect(await healthRes.json()).toMatchObject({
+      status: 'degraded',
+      miguAuth: 'expired',
+      lastSyncAt: null,
+    });
+
+    // Subsequent ingest returns 503
+    const nextRes = await fetch(`${service.baseUrl}/api/v1/ingest/tracks`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ tracks }),
+    });
+    expect(nextRes.status).toBe(503);
+    expect(await nextRes.json()).toEqual({ error: 'migu_auth_expired' });
+
+    // Confirm backoff delays [1000, 3000] occurred for transient track errors
+    expect(sleepCalls).toContain(1000);
+    expect(sleepCalls).toContain(3000);
+
+    const parsedStderr = stderrLogs.map((line) => JSON.parse(line) as Record<string, unknown>);
+    expect(parsedStderr.some((e) => e.level === 'warn' && e.event === 'track_match_failed')).toBe(
+      true,
+    );
+    expect(
+      parsedStderr.some((e) => e.level === 'error' && e.event === 'batch_aborted_auth_expired'),
+    ).toBe(true);
   });
 });
