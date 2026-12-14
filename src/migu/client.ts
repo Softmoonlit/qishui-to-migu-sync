@@ -1,6 +1,11 @@
-import { queryUserInfo as sdkQueryUserInfo } from 'migu-api-enhanced';
+import {
+  checkCanListen as sdkCheckCanListen,
+  queryUserInfo as sdkQueryUserInfo,
+  searchSong as sdkSearchSong,
+} from 'migu-api-enhanced';
 import type { AsyncMutex } from '../auth/async-mutex.js';
 import type { CredentialStore } from '../auth/credential-store.js';
+import type { CanListenItem, MiguSearchSinger, MiguSearchSong } from '../domain/types.js';
 
 export interface RawQueryUserInfoResponse {
   data?: {
@@ -13,6 +18,8 @@ export interface RawQueryUserInfoResponse {
 
 export interface MiguSdkAdapter {
   queryUserInfo(pacmtoken: string): Promise<RawQueryUserInfoResponse>;
+  searchSong(text: string, page?: number): Promise<unknown>;
+  checkCanListen(contentIds: string): Promise<unknown>;
 }
 
 export interface QueryUserInfoResult {
@@ -27,7 +34,7 @@ export interface MiguClientOptions {
   credentialStore: CredentialStore;
   mutex: AsyncMutex;
   timeoutMs: number;
-  sdk?: MiguSdkAdapter;
+  sdk?: Partial<MiguSdkAdapter>;
   onTokenRotated?: (updatedAt: string) => void;
 }
 
@@ -87,6 +94,8 @@ const TRANSIENT_BUSINESS_CODES = new Set(['199999']);
 
 const defaultSdkAdapter: MiguSdkAdapter = {
   queryUserInfo: (pacmtoken: string) => sdkQueryUserInfo(pacmtoken),
+  searchSong: (text: string, page = 1) => sdkSearchSong(text, page),
+  checkCanListen: (contentIds: string) => sdkCheckCanListen(contentIds),
 };
 
 function extractHttpStatus(error: unknown): number | undefined {
@@ -148,6 +157,140 @@ function classifyUserScopedThrow(operation: string, error: unknown): Error {
   });
 }
 
+function classifyPublicReadThrow(operation: string, error: unknown): Error {
+  if (error instanceof MiguUpstreamTransientError) {
+    return error;
+  }
+
+  const statusCode = extractHttpStatus(error);
+  const errorCode = extractErrorCode(error);
+  const message = error instanceof Error ? error.message : String(error);
+
+  if (statusCode === 429 || (statusCode !== undefined && statusCode >= 500 && statusCode < 600)) {
+    return new MiguUpstreamTransientError(
+      `Migu upstream HTTP ${statusCode} during ${operation}: ${message}`,
+      { statusCode, cause: error },
+    );
+  }
+
+  if (errorCode && TRANSIENT_NETWORK_CODES.has(errorCode)) {
+    return new MiguUpstreamTransientError(
+      `Migu upstream network error (${errorCode}) during ${operation}: ${message}`,
+      { code: errorCode, cause: error },
+    );
+  }
+
+  return new MiguUpstreamTransientError(`Migu upstream error during ${operation}: ${message}`, {
+    code: errorCode,
+    statusCode,
+    cause: error,
+  });
+}
+
+function assertPublicSuccessEnvelope(
+  operation: string,
+  raw: unknown,
+): { code: string; info?: string; data: unknown } {
+  if (!raw || typeof raw !== 'object') {
+    throw new MiguUpstreamTransientError(
+      `Migu upstream returned malformed payload during ${operation}`,
+    );
+  }
+
+  const record = raw as { code?: unknown; info?: unknown; data?: unknown };
+  if (record.code === undefined || record.code === null) {
+    throw new MiguUpstreamTransientError(
+      `Migu upstream returned malformed payload without business code during ${operation}`,
+    );
+  }
+
+  const code = String(record.code).trim();
+  const info = typeof record.info === 'string' ? record.info : undefined;
+
+  if (code.length === 0) {
+    throw new MiguUpstreamTransientError(
+      `Migu upstream returned empty business code during ${operation}`,
+    );
+  }
+
+  if (code !== '000000') {
+    throw new MiguUpstreamTransientError(
+      `Migu upstream non-success code during ${operation} (code=${code}, info=${info ?? ''})`,
+      { code },
+    );
+  }
+
+  return { code, info, data: record.data };
+}
+
+function narrowSearchSong(rawSong: unknown): MiguSearchSong | null {
+  if (!rawSong || typeof rawSong !== 'object') {
+    return null;
+  }
+
+  const song = rawSong as {
+    contentId?: unknown;
+    songName?: unknown;
+    singerList?: unknown;
+    playNumDesc?: unknown;
+    showTags?: unknown;
+  };
+
+  const contentId = typeof song.contentId === 'string' ? song.contentId.trim() : '';
+  const songName = typeof song.songName === 'string' ? song.songName : '';
+
+  const singerList: MiguSearchSinger[] = [];
+  if (Array.isArray(song.singerList)) {
+    for (const entry of song.singerList) {
+      if (entry && typeof entry === 'object' && typeof (entry as { name?: unknown }).name === 'string') {
+        singerList.push({ name: (entry as { name: string }).name });
+      }
+    }
+  }
+
+  const playNumDesc = typeof song.playNumDesc === 'string' ? song.playNumDesc : undefined;
+
+  let showTags: string[] | undefined;
+  if (Array.isArray(song.showTags)) {
+    showTags = song.showTags.filter((tag): tag is string => typeof tag === 'string');
+  }
+
+  return {
+    contentId,
+    songName,
+    singerList,
+    playNumDesc,
+    showTags,
+  };
+}
+
+function narrowCanListenItem(rawItem: unknown): CanListenItem | null {
+  if (!rawItem || typeof rawItem !== 'object') {
+    return null;
+  }
+
+  const item = rawItem as {
+    contentId?: unknown;
+    canListen?: unknown;
+    limitLength?: unknown;
+  };
+
+  if (
+    typeof item.contentId !== 'string' ||
+    item.contentId.trim().length === 0 ||
+    typeof item.canListen !== 'boolean' ||
+    typeof item.limitLength !== 'boolean'
+  ) {
+    return null;
+  }
+
+  return {
+    contentId: item.contentId.trim(),
+    canListen: item.canListen,
+    limitLength: item.limitLength,
+  };
+}
+
 async function withTimeout<T>(operation: string, timeoutMs: number, fn: () => Promise<T>): Promise<T> {
   let timer: NodeJS.Timeout | undefined;
   try {
@@ -175,7 +318,10 @@ export class MiguClient {
     this.credentialStore = options.credentialStore;
     this.mutex = options.mutex;
     this.timeoutMs = options.timeoutMs;
-    this.sdk = options.sdk ?? defaultSdkAdapter;
+    this.sdk = {
+      ...defaultSdkAdapter,
+      ...options.sdk,
+    };
     this.onTokenRotated = options.onTokenRotated;
   }
 
@@ -239,5 +385,73 @@ export class MiguClient {
         savedUpdatedAt,
       };
     });
+  }
+
+  async searchSong(text: string, page = 1): Promise<MiguSearchSong[]> {
+    let raw: unknown;
+    try {
+      raw = await withTimeout('searchSong', this.timeoutMs, () => this.sdk.searchSong(text, page));
+    } catch (error) {
+      throw classifyPublicReadThrow('searchSong', error);
+    }
+
+    const envelope = assertPublicSuccessEnvelope('searchSong', raw);
+    const data = envelope.data;
+    if (!data || typeof data !== 'object') {
+      return [];
+    }
+
+    const items = (data as { items?: unknown }).items;
+    if (!Array.isArray(items)) {
+      return [];
+    }
+
+    const songs: MiguSearchSong[] = [];
+    for (const item of items) {
+      if (!item || typeof item !== 'object') {
+        continue;
+      }
+      const narrowed = narrowSearchSong((item as { song?: unknown }).song);
+      if (narrowed !== null) {
+        songs.push(narrowed);
+      }
+    }
+    return songs;
+  }
+
+  async checkCanListen(contentIds: string): Promise<CanListenItem[]> {
+    const trimmedIds = contentIds.trim();
+    if (trimmedIds.length === 0) {
+      return [];
+    }
+
+    let raw: unknown;
+    try {
+      raw = await withTimeout('checkCanListen', this.timeoutMs, () =>
+        this.sdk.checkCanListen(trimmedIds),
+      );
+    } catch (error) {
+      throw classifyPublicReadThrow('checkCanListen', error);
+    }
+
+    const envelope = assertPublicSuccessEnvelope('checkCanListen', raw);
+    const data = envelope.data;
+    if (!data || typeof data !== 'object') {
+      return [];
+    }
+
+    const list = (data as { canListenRespItemList?: unknown }).canListenRespItemList;
+    if (!Array.isArray(list)) {
+      return [];
+    }
+
+    const results: CanListenItem[] = [];
+    for (const item of list) {
+      const narrowed = narrowCanListenItem(item);
+      if (narrowed !== null) {
+        results.push(narrowed);
+      }
+    }
+    return results;
   }
 }

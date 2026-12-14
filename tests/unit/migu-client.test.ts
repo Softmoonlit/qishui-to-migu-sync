@@ -186,4 +186,204 @@ describe('MiguClient', () => {
       await expect(client.queryUserInfo('token')).rejects.toThrow(MiguAuthExpiredError);
     }
   });
+
+  it('searchSong passes raw text without encodeURIComponent, narrows items[i].song, and bypasses AsyncMutex', async () => {
+    const store = await makeStore();
+    const mutex = new AsyncMutex();
+    const searchSongMock = vi.fn().mockResolvedValue({
+      code: '000000',
+      data: {
+        items: [
+          {
+            song: {
+              contentId: '600547019230000001',
+              songName: '春庭雪',
+              singerList: [{ name: '等什么君' }, { name: 123 }, null],
+              playNumDesc: '5.0亿',
+              showTags: ['HQ', 42],
+            },
+          },
+          { song: null },
+          {},
+          {
+            song: {
+              contentId: ' 600547019230000002 ',
+              songName: '春庭雪（DJ版）',
+              singerList: 'invalid',
+            },
+          },
+        ],
+      },
+    });
+
+    const client = new MiguClient({
+      credentialStore: store,
+      mutex,
+      timeoutMs: 1000,
+      sdk: {
+        queryUserInfo: vi.fn(),
+        searchSong: searchSongMock,
+        checkCanListen: vi.fn(),
+      },
+    });
+
+    // Hold the mutex indefinitely while calling public read-only searchSong
+    let releaseLock!: () => void;
+    const lockHeld = new Promise<void>((resolve) => {
+      releaseLock = resolve;
+    });
+    const lockTask = mutex.runExclusive(async () => {
+      await lockHeld;
+    });
+
+    const queryText = '春庭雪 / A&B?';
+    const songs = await client.searchSong(queryText, 1);
+
+    releaseLock();
+    await lockTask;
+
+    expect(searchSongMock).toHaveBeenCalledWith(queryText, 1);
+    expect(songs).toEqual([
+      {
+        contentId: '600547019230000001',
+        songName: '春庭雪',
+        singerList: [{ name: '等什么君' }],
+        playNumDesc: '5.0亿',
+        showTags: ['HQ'],
+      },
+      {
+        contentId: '600547019230000002',
+        songName: '春庭雪（DJ版）',
+        singerList: [],
+        playNumDesc: undefined,
+        showTags: undefined,
+      },
+    ]);
+  });
+
+  it('searchSong enforces timeout and classifies upstream errors as transient', async () => {
+    const store = await makeStore();
+    const timeoutClient = new MiguClient({
+      credentialStore: store,
+      mutex: new AsyncMutex(),
+      timeoutMs: 40,
+      sdk: {
+        queryUserInfo: vi.fn(),
+        searchSong: () => new Promise(() => {}),
+        checkCanListen: vi.fn(),
+      },
+    });
+
+    await expect(timeoutClient.searchSong('稻香', 1)).rejects.toThrow(UpstreamTimeoutError);
+
+    const errorCases: Array<() => Promise<unknown>> = [
+      () => Promise.reject(Object.assign(new Error('reset'), { code: 'ECONNRESET' })),
+      () => Promise.reject(Object.assign(new Error('rate limited'), { response: { status: 429 } })),
+      () => Promise.reject(Object.assign(new Error('server error'), { response: { status: 503 } })),
+      () => Promise.resolve({ code: '199999', info: '系统繁忙' }),
+      () => Promise.resolve({ code: '500001', info: 'upstream error' }),
+      () => Promise.resolve('<html>502</html>'),
+      () => Promise.resolve({}),
+    ];
+
+    for (const impl of errorCases) {
+      const client = new MiguClient({
+        credentialStore: store,
+        mutex: new AsyncMutex(),
+        timeoutMs: 1000,
+        sdk: {
+          queryUserInfo: vi.fn(),
+          searchSong: impl,
+          checkCanListen: vi.fn(),
+        },
+      });
+      await expect(client.searchSong('稻香', 1)).rejects.toThrow(MiguUpstreamTransientError);
+    }
+  });
+
+  it('checkCanListen narrows canListenRespItemList, skips empty input, and bypasses AsyncMutex', async () => {
+    const store = await makeStore();
+    const mutex = new AsyncMutex();
+    const checkCanListenMock = vi.fn().mockResolvedValue({
+      code: '000000',
+      info: 'ok',
+      data: {
+        canListenRespItemList: [
+          { contentId: '600547019230000001', canListen: true, limitLength: false },
+          { contentId: ' 600547019230000002 ', canListen: false, limitLength: true },
+          { contentId: '600547019230000003', canListen: false, limitLength: false },
+          { contentId: '', canListen: true, limitLength: false },
+          { contentId: '600547019230000004', canListen: 'yes', limitLength: false },
+          null,
+        ],
+      },
+    });
+
+    const client = new MiguClient({
+      credentialStore: store,
+      mutex,
+      timeoutMs: 1000,
+      sdk: {
+        queryUserInfo: vi.fn(),
+        searchSong: vi.fn(),
+        checkCanListen: checkCanListenMock,
+      },
+    });
+
+    expect(await client.checkCanListen('   ')).toEqual([]);
+    expect(checkCanListenMock).not.toHaveBeenCalled();
+
+    let releaseLock!: () => void;
+    const lockHeld = new Promise<void>((resolve) => {
+      releaseLock = resolve;
+    });
+    const lockTask = mutex.runExclusive(async () => {
+      await lockHeld;
+    });
+
+    const items = await client.checkCanListen('600547019230000001,600547019230000002');
+
+    releaseLock();
+    await lockTask;
+
+    expect(checkCanListenMock).toHaveBeenCalledWith('600547019230000001,600547019230000002');
+    expect(items).toEqual([
+      { contentId: '600547019230000001', canListen: true, limitLength: false },
+      { contentId: '600547019230000002', canListen: false, limitLength: true },
+      { contentId: '600547019230000003', canListen: false, limitLength: false },
+    ]);
+  });
+
+  it('checkCanListen enforces timeout and classifies upstream errors as transient', async () => {
+    const store = await makeStore();
+    const timeoutClient = new MiguClient({
+      credentialStore: store,
+      mutex: new AsyncMutex(),
+      timeoutMs: 40,
+      sdk: {
+        queryUserInfo: vi.fn(),
+        searchSong: vi.fn(),
+        checkCanListen: () => new Promise(() => {}),
+      },
+    });
+
+    await expect(timeoutClient.checkCanListen('600547019230000001')).rejects.toThrow(
+      UpstreamTimeoutError,
+    );
+
+    const errorClient = new MiguClient({
+      credentialStore: store,
+      mutex: new AsyncMutex(),
+      timeoutMs: 1000,
+      sdk: {
+        queryUserInfo: vi.fn(),
+        searchSong: vi.fn(),
+        checkCanListen: vi.fn().mockResolvedValue({ code: '199999', info: '系统繁忙' }),
+      },
+    });
+
+    await expect(errorClient.checkCanListen('600547019230000001')).rejects.toThrow(
+      MiguUpstreamTransientError,
+    );
+  });
 });

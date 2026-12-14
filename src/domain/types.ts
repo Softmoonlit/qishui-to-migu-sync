@@ -23,3 +23,43 @@ export interface HealthSnapshot {
   tokenUpdatedAt: string | null;
   lastSyncAt: string | null;
 }
+
+export interface SourceTrack {
+  title: string;
+  artists: string[];
+}
+
+export interface MiguSearchSinger {
+  name: string;
+}
+
+export interface MiguSearchSong {
+  contentId: string;
+  songName: string;
+  singerList: MiguSearchSinger[];
+  playNumDesc?: string;
+  showTags?: string[];
+}
+
+export interface CanListenItem {
+  contentId: string;
+  canListen: boolean;
+  limitLength: boolean;
+}
+
+export type UnmatchedReason = 'empty_search' | 'filtered_accompaniment' | 'no_copyright';
+
+export type CatalogMatchResult =
+  | {
+      matched: true;
+      coreTitle: string;
+      contentId: string;
+      songName: string;
+      singers: string[];
+      playNumDesc?: string;
+    }
+  | {
+      matched: false;
+      coreTitle: string;
+      reason: UnmatchedReason;
+    };
