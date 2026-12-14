@@ -1,8 +1,9 @@
 import crypto from 'node:crypto';
 import http from 'node:http';
-import type { ZodType } from 'zod';
-import type { HealthSnapshot } from '../domain/types.js';
+import { z, type ZodType } from 'zod';
+import type { HealthSnapshot, MiguAuthStatus, SourceTrack } from '../domain/types.js';
 import type { Logger } from '../logger.js';
+import type { EnqueueResult } from '../sync/queue.js';
 
 export const MAX_BODY_BYTES = 1_048_576; // 1 MB
 
@@ -161,6 +162,57 @@ function extractPathname(rawUrl: string | undefined): string | null {
     return null;
   }
   return pathPart;
+}
+
+export const TrackSchema = z.object({
+  title: z.string().trim().min(1),
+  artists: z.array(z.string().trim()),
+});
+
+export const IngestRequestSchema = z.object({
+  tracks: z.array(TrackSchema),
+});
+
+export interface IngestTracksRouteOptions {
+  getMiguAuth: () => MiguAuthStatus;
+  enqueueTracks: (tracks: SourceTrack[]) => EnqueueResult;
+  logger: Logger;
+}
+
+export function createIngestTracksRoute(options: IngestTracksRouteOptions): HttpRoute {
+  return {
+    method: 'POST',
+    path: '/api/v1/ingest/tracks',
+    requireAuth: true,
+    handler: async (req, res) => {
+      const body = await parseJsonWithSchema(req, IngestRequestSchema);
+
+      if (options.getMiguAuth() === 'expired') {
+        options.logger.error('ingest_rejected_migu_auth_expired', {
+          receivedCount: body.tracks.length,
+        });
+        sendJson(res, 503, { error: 'migu_auth_expired' });
+        return;
+      }
+
+      if (body.tracks.length === 0) {
+        sendJson(res, 202, {
+          accepted: true,
+          receivedCount: 0,
+          skippedDuplicateBatch: false,
+        });
+        return;
+      }
+
+      const result = options.enqueueTracks(body.tracks);
+      sendJson(res, 202, {
+        accepted: true,
+        batchId: result.batchId,
+        receivedCount: result.receivedCount,
+        skippedDuplicateBatch: result.skippedDuplicateBatch,
+      });
+    },
+  };
 }
 
 export function createHttpServer(options: CreateHttpServerOptions): http.Server {

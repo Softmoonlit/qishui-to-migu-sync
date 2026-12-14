@@ -407,4 +407,154 @@ describe('MiguClient', () => {
       MiguUpstreamTransientError,
     );
   });
+
+  it('addSongToMyList filters blanks, converts string successNum, returns repeats, and persists rotated token inside mutex', async () => {
+    const store = await makeStore();
+    await store.saveAtomically('token-v1');
+    const onTokenRotated = vi.fn();
+    const mutex = new AsyncMutex();
+
+    const addSongMock = vi.fn().mockResolvedValue({
+      data: {
+        code: '000000',
+        info: 'success',
+        data: {
+          musicListId: '237996173',
+          successNum: '2',
+          fail2LocalCheckContentIdList: ['600547019230000099'],
+          fail2RepeatContentIdList: ['600547019230000003'],
+        },
+      },
+      newPacmToken: 'token-v2-rotated',
+    });
+
+    const client = new MiguClient({
+      credentialStore: store,
+      mutex,
+      timeoutMs: 1000,
+      sdk: {
+        addSongToMyList: addSongMock,
+      },
+      onTokenRotated,
+    });
+
+    const result = await client.addSongToMyList('token-v1', '237996173', [
+      ' 600547019230000001 ',
+      '',
+      '   ',
+      '600547019230000002',
+      '600547019230000003',
+      '',
+    ]);
+
+    expect(addSongMock).toHaveBeenCalledWith(
+      'token-v1',
+      '237996173',
+      '600547019230000001,600547019230000002,600547019230000003',
+    );
+    expect(result).toMatchObject({
+      code: '000000',
+      info: 'success',
+      musicListId: '237996173',
+      successNum: 2,
+      fail2LocalCheckContentIdList: ['600547019230000099'],
+      fail2RepeatContentIdList: ['600547019230000003'],
+      newPacmToken: 'token-v2-rotated',
+    });
+    expect(typeof result.successNum).toBe('number');
+    expect(result.savedUpdatedAt).toBeTruthy();
+    expect(onTokenRotated).toHaveBeenCalledWith(result.savedUpdatedAt);
+
+    const loaded = await store.load();
+    expect(loaded?.migu.pacmtoken).toBe('token-v2-rotated');
+  });
+
+  it('addSongToMyList skips SDK call when all contentIds are empty/whitespace', async () => {
+    const store = await makeStore();
+    const addSongMock = vi.fn();
+
+    const client = new MiguClient({
+      credentialStore: store,
+      mutex: new AsyncMutex(),
+      timeoutMs: 1000,
+      sdk: {
+        addSongToMyList: addSongMock,
+      },
+    });
+
+    const result = await client.addSongToMyList('token-v1', '237996173', ['', '   ']);
+    expect(addSongMock).not.toHaveBeenCalled();
+    expect(result).toEqual({
+      code: '000000',
+      info: undefined,
+      musicListId: '237996173',
+      successNum: 0,
+      fail2LocalCheckContentIdList: [],
+      fail2RepeatContentIdList: [],
+      newPacmToken: null,
+      savedUpdatedAt: null,
+    });
+  });
+
+  it('addSongToMyList serializes with queryUserInfo via AsyncMutex and classifies transient/auth errors', async () => {
+    const store = await makeStore();
+    const mutex = new AsyncMutex();
+    const order: string[] = [];
+
+    const client = new MiguClient({
+      credentialStore: store,
+      mutex,
+      timeoutMs: 1000,
+      sdk: {
+        queryUserInfo: vi.fn().mockImplementation(async () => {
+          order.push('query:start');
+          await new Promise((resolve) => setTimeout(resolve, 35));
+          order.push('query:end');
+          return { data: { code: '000000', info: 'ok' }, newPacmToken: '' };
+        }),
+        addSongToMyList: vi.fn().mockImplementation(async () => {
+          order.push('add:start');
+          await new Promise((resolve) => setTimeout(resolve, 5));
+          order.push('add:end');
+          return {
+            data: { code: '000000', data: { musicListId: '237996173', successNum: '1' } },
+            newPacmToken: '',
+          };
+        }),
+      },
+    });
+
+    await Promise.all([
+      client.queryUserInfo('token-v1'),
+      client.addSongToMyList('token-v1', '237996173', ['600547019230000001']),
+    ]);
+    expect(order).toEqual(['query:start', 'query:end', 'add:start', 'add:end']);
+
+    const authExpiredClient = new MiguClient({
+      credentialStore: store,
+      mutex: new AsyncMutex(),
+      timeoutMs: 1000,
+      sdk: {
+        addSongToMyList: vi.fn().mockResolvedValue({
+          data: { code: '850001', info: '登录超时' },
+          newPacmToken: '',
+        }),
+      },
+    });
+    await expect(
+      authExpiredClient.addSongToMyList('token-v1', '237996173', ['600547019230000001']),
+    ).rejects.toThrow(MiguAuthExpiredError);
+
+    const transientClient = new MiguClient({
+      credentialStore: store,
+      mutex: new AsyncMutex(),
+      timeoutMs: 40,
+      sdk: {
+        addSongToMyList: () => new Promise(() => {}),
+      },
+    });
+    await expect(
+      transientClient.addSongToMyList('token-v1', '237996173', ['600547019230000001']),
+    ).rejects.toThrow(UpstreamTimeoutError);
+  });
 });

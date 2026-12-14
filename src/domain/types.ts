@@ -63,3 +63,20 @@ export type CatalogMatchResult =
       coreTitle: string;
       reason: UnmatchedReason;
     };
+
+export interface SyncBatch {
+  batchId: string;
+  receivedCount: number;
+  tracks: SourceTrack[];
+}
+
+export interface BatchCompletionSummary {
+  batchId: string;
+  totalTracks: number;
+  matchedCount: number;
+  unmatchedCount: number;
+  uniqueContentIds: number;
+  addedCount: number;
+  repeatSkippedCount: number;
+  durationMs: number;
+}

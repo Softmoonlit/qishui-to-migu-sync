@@ -3,24 +3,28 @@ import { AsyncMutex } from './auth/async-mutex.js';
 import { CredentialStore } from './auth/credential-store.js';
 import type { AppConfig } from './config.js';
 import type { HealthSnapshot, MiguAuthStatus } from './domain/types.js';
-import { createHttpServer } from './http/server.js';
+import { createHttpServer, createIngestTracksRoute } from './http/server.js';
 import type { Logger } from './logger.js';
+import { CatalogMatcher } from './matching/matcher.js';
 import {
   MiguAuthExpiredError,
   MiguClient,
   type MiguSdkAdapter,
 } from './migu/client.js';
+import { SyncQueue } from './sync/queue.js';
+import { SyncWorker } from './sync/worker.js';
 
 export interface StartServiceOptions {
   config: AppConfig;
   logger: Logger;
-  sdk?: MiguSdkAdapter;
+  sdk?: Partial<MiguSdkAdapter>;
 }
 
 export interface RunningService {
   server: http.Server;
   baseUrl: string;
   getHealth: () => HealthSnapshot;
+  waitForIdle: () => Promise<void>;
   stop: () => Promise<void>;
 }
 
@@ -28,8 +32,9 @@ export async function startService(options: StartServiceOptions): Promise<Runnin
   const { config, logger } = options;
 
   let miguAuth: MiguAuthStatus = 'expired';
+  let currentPacmToken: string | null = null;
   let tokenUpdatedAt: string | null = null;
-  const lastSyncAt: string | null = null;
+  let lastSyncAt: string | null = null;
 
   const credentialStore = new CredentialStore(config.credentialsPath, logger);
   const mutex = new AsyncMutex();
@@ -56,6 +61,7 @@ export async function startService(options: StartServiceOptions): Promise<Runnin
     try {
       const result = await miguClient.queryUserInfo(stored.migu.pacmtoken);
       miguAuth = 'ok';
+      currentPacmToken = result.newPacmToken ?? stored.migu.pacmtoken;
       if (result.savedUpdatedAt) {
         tokenUpdatedAt = result.savedUpdatedAt;
       }
@@ -82,6 +88,30 @@ export async function startService(options: StartServiceOptions): Promise<Runnin
     }
   }
 
+  const matcher = new CatalogMatcher(miguClient);
+  const syncWorker = new SyncWorker({
+    matcher,
+    targetPlaylistId: config.miguTargetPlaylistId,
+    logger,
+    addSongToMyList: async (playlistId, contentIds) => {
+      if (!currentPacmToken) {
+        throw new MiguAuthExpiredError('Migu pacmtoken is unavailable');
+      }
+      const res = await miguClient.addSongToMyList(currentPacmToken, playlistId, contentIds);
+      if (res.newPacmToken) {
+        currentPacmToken = res.newPacmToken;
+      }
+      return res;
+    },
+    onBatchCompleted: (completedAt) => {
+      lastSyncAt = completedAt;
+    },
+  });
+  const syncQueue = new SyncQueue({
+    worker: syncWorker,
+    logger,
+  });
+
   const getHealth = (): HealthSnapshot => ({
     status: miguAuth === 'ok' ? 'ok' : 'degraded',
     miguAuth,
@@ -93,6 +123,13 @@ export async function startService(options: StartServiceOptions): Promise<Runnin
     ingestToken: config.ingestToken,
     getHealth,
     logger,
+    routes: [
+      createIngestTracksRoute({
+        getMiguAuth: () => miguAuth,
+        enqueueTracks: (tracks) => syncQueue.enqueue(tracks),
+        logger,
+      }),
+    ],
   });
 
   await new Promise<void>((resolve, reject) => {
@@ -124,6 +161,7 @@ export async function startService(options: StartServiceOptions): Promise<Runnin
     server,
     baseUrl,
     getHealth,
+    waitForIdle: () => syncQueue.waitForIdle(),
     stop: () =>
       new Promise<void>((resolve, reject) => {
         server.close((err) => {

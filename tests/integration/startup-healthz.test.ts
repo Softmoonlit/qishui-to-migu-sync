@@ -47,7 +47,7 @@ describe('Service bootstrap and /healthz fault tolerance', () => {
       stderr: (line) => logs.push(line),
     });
 
-    const sdk: MiguSdkAdapter = {
+    const sdk: Partial<MiguSdkAdapter> = {
       queryUserInfo: vi.fn(),
     };
 
@@ -95,7 +95,7 @@ describe('Service bootstrap and /healthz fault tolerance', () => {
       stderr: (line) => logs.push(line),
     });
 
-    const sdk: MiguSdkAdapter = {
+    const sdk: Partial<MiguSdkAdapter> = {
       queryUserInfo: vi.fn().mockResolvedValue({
         data: { code: '000000', info: 'ok' },
         newPacmToken: 'fresh-rotated-pacmtoken-secret',
@@ -153,7 +153,7 @@ describe('Service bootstrap and /healthz fault tolerance', () => {
       stderr: (line) => logs.push(line),
     });
 
-    const sdk: MiguSdkAdapter = {
+    const sdk: Partial<MiguSdkAdapter> = {
       queryUserInfo: vi.fn().mockResolvedValue({
         data: { code: '850001', info: '登录超时' },
         newPacmToken: '',

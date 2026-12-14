@@ -1,4 +1,5 @@
 import {
+  addSongToMyList as sdkAddSongToMyList,
   checkCanListen as sdkCheckCanListen,
   queryUserInfo as sdkQueryUserInfo,
   searchSong as sdkSearchSong,
@@ -7,17 +8,25 @@ import type { AsyncMutex } from '../auth/async-mutex.js';
 import type { CredentialStore } from '../auth/credential-store.js';
 import type { CanListenItem, MiguSearchSinger, MiguSearchSong } from '../domain/types.js';
 
-export interface RawQueryUserInfoResponse {
+export interface RawUserScopedResponse {
   data?: {
     code?: string | number;
     info?: string;
     userInfoItem?: unknown;
+    data?: unknown;
   };
   newPacmToken?: string;
 }
 
+export type RawQueryUserInfoResponse = RawUserScopedResponse;
+
 export interface MiguSdkAdapter {
   queryUserInfo(pacmtoken: string): Promise<RawQueryUserInfoResponse>;
+  addSongToMyList(
+    pacmtoken: string,
+    playlistId: string,
+    contentIds: string,
+  ): Promise<RawUserScopedResponse>;
   searchSong(text: string, page?: number): Promise<unknown>;
   checkCanListen(contentIds: string): Promise<unknown>;
 }
@@ -26,6 +35,17 @@ export interface QueryUserInfoResult {
   code: string;
   info: string | undefined;
   userInfoItem: unknown;
+  newPacmToken: string | null;
+  savedUpdatedAt: string | null;
+}
+
+export interface AddSongToMyListResult {
+  code: string;
+  info: string | undefined;
+  musicListId: string;
+  successNum: number;
+  fail2LocalCheckContentIdList: string[];
+  fail2RepeatContentIdList: string[];
   newPacmToken: string | null;
   savedUpdatedAt: string | null;
 }
@@ -101,6 +121,8 @@ const TRANSIENT_BUSINESS_CODES = new Set(['199999']);
 
 const defaultSdkAdapter: MiguSdkAdapter = {
   queryUserInfo: (pacmtoken: string) => sdkQueryUserInfo(pacmtoken),
+  addSongToMyList: (pacmtoken: string, playlistId: string, contentIds: string) =>
+    sdkAddSongToMyList(pacmtoken, playlistId, contentIds),
   searchSong: (text: string, page = 1) => sdkSearchSong(text, page),
   checkCanListen: (contentIds: string) => sdkCheckCanListen(contentIds),
 };
@@ -319,6 +341,31 @@ function narrowCanListenItem(rawItem: unknown): CanListenItem | null {
   };
 }
 
+function narrowStringArray(value: unknown): string[] {
+  if (!Array.isArray(value)) {
+    return [];
+  }
+  return value
+    .filter((entry): entry is string => typeof entry === 'string')
+    .map((entry) => entry.trim())
+    .filter((entry) => entry.length > 0);
+}
+
+function parseNonNegativeNumber(value: unknown): number {
+  if (typeof value === 'number') {
+    return Number.isFinite(value) && value >= 0 ? value : 0;
+  }
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    if (trimmed.length === 0) {
+      return 0;
+    }
+    const parsed = Number(trimmed);
+    return Number.isFinite(parsed) && parsed >= 0 ? parsed : 0;
+  }
+  return 0;
+}
+
 async function withTimeout<T>(operation: string, timeoutMs: number, fn: () => Promise<T>): Promise<T> {
   let timer: NodeJS.Timeout | undefined;
   try {
@@ -353,21 +400,28 @@ export class MiguClient {
     this.onTokenRotated = options.onTokenRotated;
   }
 
-  async queryUserInfo(pacmtoken: string): Promise<QueryUserInfoResult> {
+  private async invokeUserScoped(
+    operation: string,
+    fn: () => Promise<RawUserScopedResponse>,
+  ): Promise<{
+    code: string;
+    info: string | undefined;
+    data: NonNullable<RawUserScopedResponse['data']>;
+    newPacmToken: string | null;
+    savedUpdatedAt: string | null;
+  }> {
     return this.mutex.runExclusive(async () => {
-      let raw: RawQueryUserInfoResponse;
+      let raw: RawUserScopedResponse;
       try {
-        raw = await withTimeout('queryUserInfo', this.timeoutMs, () =>
-          this.sdk.queryUserInfo(pacmtoken),
-        );
+        raw = await withTimeout(operation, this.timeoutMs, fn);
       } catch (error) {
-        throw classifyUserScopedThrow('queryUserInfo', error);
+        throw classifyUserScopedThrow(operation, error);
       }
 
       const data = raw?.data;
       if (!data || typeof data !== 'object' || data.code === undefined || data.code === null) {
         throw new MiguUpstreamTransientError(
-          'Migu upstream returned malformed payload without business code during queryUserInfo',
+          `Migu upstream returned malformed payload without business code during ${operation}`,
         );
       }
 
@@ -376,19 +430,19 @@ export class MiguClient {
 
       if (code.length === 0) {
         throw new MiguUpstreamTransientError(
-          'Migu upstream returned empty business code during queryUserInfo',
+          `Migu upstream returned empty business code during ${operation}`,
         );
       }
 
       if (code !== '000000') {
         if (TRANSIENT_BUSINESS_CODES.has(code)) {
           throw new MiguUpstreamTransientError(
-            `Migu upstream busy during queryUserInfo (code=${code}, info=${info ?? ''})`,
+            `Migu upstream busy during ${operation} (code=${code}, info=${info ?? ''})`,
             { code },
           );
         }
         throw new MiguAuthExpiredError(
-          `Migu auth expired during queryUserInfo (code=${code}, info=${info ?? ''})`,
+          `Migu auth expired during ${operation} (code=${code}, info=${info ?? ''})`,
           { code },
         );
       }
@@ -408,11 +462,73 @@ export class MiguClient {
       return {
         code,
         info,
-        userInfoItem: raw.data?.userInfoItem,
+        data,
         newPacmToken: rotatedToken,
         savedUpdatedAt,
       };
     });
+  }
+
+  async queryUserInfo(pacmtoken: string): Promise<QueryUserInfoResult> {
+    const res = await this.invokeUserScoped('queryUserInfo', () =>
+      this.sdk.queryUserInfo(pacmtoken),
+    );
+    return {
+      code: res.code,
+      info: res.info,
+      userInfoItem: res.data.userInfoItem,
+      newPacmToken: res.newPacmToken,
+      savedUpdatedAt: res.savedUpdatedAt,
+    };
+  }
+
+  async addSongToMyList(
+    pacmtoken: string,
+    playlistId: string,
+    contentIds: readonly string[],
+  ): Promise<AddSongToMyListResult> {
+    const cleanedIds = contentIds.map((id) => id.trim()).filter((id) => id.length > 0);
+    if (cleanedIds.length === 0) {
+      return {
+        code: '000000',
+        info: undefined,
+        musicListId: playlistId,
+        successNum: 0,
+        fail2LocalCheckContentIdList: [],
+        fail2RepeatContentIdList: [],
+        newPacmToken: null,
+        savedUpdatedAt: null,
+      };
+    }
+
+    const joinedIds = cleanedIds.join(',');
+    const res = await this.invokeUserScoped('addSongToMyList', () =>
+      this.sdk.addSongToMyList(pacmtoken, playlistId, joinedIds),
+    );
+
+    const payload =
+      res.data.data && typeof res.data.data === 'object'
+        ? (res.data.data as {
+            musicListId?: unknown;
+            successNum?: unknown;
+            fail2LocalCheckContentIdList?: unknown;
+            fail2RepeatContentIdList?: unknown;
+          })
+        : {};
+
+    return {
+      code: res.code,
+      info: res.info,
+      musicListId:
+        typeof payload.musicListId === 'string' && payload.musicListId.trim().length > 0
+          ? payload.musicListId.trim()
+          : playlistId,
+      successNum: parseNonNegativeNumber(payload.successNum),
+      fail2LocalCheckContentIdList: narrowStringArray(payload.fail2LocalCheckContentIdList),
+      fail2RepeatContentIdList: narrowStringArray(payload.fail2RepeatContentIdList),
+      newPacmToken: res.newPacmToken,
+      savedUpdatedAt: res.savedUpdatedAt,
+    };
   }
 
   private async invokePublicRead(operation: string, fn: () => Promise<unknown>): Promise<unknown> {
