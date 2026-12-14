@@ -54,6 +54,30 @@ const envSchema = z.object({
   LOG_FORMAT: z.enum(['json', 'pretty']).default('json'),
 });
 
+export interface CliConfig {
+  credentialsPath: string;
+  upstreamTimeoutMs: number;
+}
+
+const cliEnvSchema = z.object({
+  CREDENTIALS_PATH: z.string().trim().min(1).default(DEFAULT_CREDENTIALS_PATH),
+  UPSTREAM_TIMEOUT_MS: z.coerce.number().int().positive().default(15_000),
+});
+
+export function loadCliConfig(env: NodeJS.ProcessEnv = process.env): CliConfig {
+  const result = cliEnvSchema.safeParse(env);
+  if (!result.success) {
+    const details = result.error.issues
+      .map((issue) => `${issue.path.join('.') || 'env'}: ${issue.message}`)
+      .join('; ');
+    throw new Error(`Invalid CLI configuration: ${details}`);
+  }
+  return {
+    credentialsPath: path.resolve(expandHomeDir(result.data.CREDENTIALS_PATH)),
+    upstreamTimeoutMs: result.data.UPSTREAM_TIMEOUT_MS,
+  };
+}
+
 export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
   const result = envSchema.safeParse(env);
   if (!result.success) {

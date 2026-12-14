@@ -12,6 +12,11 @@ const storedCredentialsSchema = z.object({
   }),
 });
 
+export type PrimaryCredentialReadResult =
+  | { status: 'ok'; data: StoredCredentials }
+  | { status: 'missing' }
+  | { status: 'corrupted'; reason: string };
+
 type ReadResult =
   | { status: 'ok'; data: StoredCredentials; raw: string }
   | { status: 'missing' }
@@ -44,6 +49,7 @@ export class CredentialStore {
   private readonly backupPath: string;
   private readonly logger: Logger;
   private lastWrittenMtimeMs: number | null = null;
+  private writingCount = 0;
 
   constructor(filePath: string, logger: Logger) {
     this.filePath = filePath;
@@ -51,8 +57,24 @@ export class CredentialStore {
     this.logger = logger;
   }
 
+  getFilePath(): string {
+    return this.filePath;
+  }
+
+  isWriting(): boolean {
+    return this.writingCount > 0;
+  }
+
   getLastWrittenMtimeMs(): number | null {
     return this.lastWrittenMtimeMs;
+  }
+
+  async readPrimary(): Promise<PrimaryCredentialReadResult> {
+    const primary = await this.readAndValidate(this.filePath);
+    if (primary.status === 'ok') {
+      return { status: 'ok', data: primary.data };
+    }
+    return primary;
   }
 
   async load(): Promise<StoredCredentials | null> {
@@ -92,33 +114,38 @@ export class CredentialStore {
       throw new Error('Cannot save empty pacmtoken');
     }
 
-    const parentDir = path.dirname(this.filePath);
-    await fs.mkdir(parentDir, { recursive: true, mode: 0o700 });
-    await fs.chmod(parentDir, 0o700);
+    this.writingCount += 1;
+    try {
+      const parentDir = path.dirname(this.filePath);
+      await fs.mkdir(parentDir, { recursive: true, mode: 0o700 });
+      await fs.chmod(parentDir, 0o700);
 
-    const existingPrimary = await this.readAndValidate(this.filePath);
-    if (existingPrimary.status === 'ok') {
-      await writeFileAtomicallyWithSync(this.backupPath, existingPrimary.raw);
-    }
+      const existingPrimary = await this.readAndValidate(this.filePath);
+      if (existingPrimary.status === 'ok') {
+        await writeFileAtomicallyWithSync(this.backupPath, existingPrimary.raw);
+      }
 
-    const updatedAt = new Date().toISOString();
-    const payload: StoredCredentials = {
-      migu: {
+      const updatedAt = new Date().toISOString();
+      const payload: StoredCredentials = {
+        migu: {
+          pacmtoken: trimmed,
+          updatedAt,
+        },
+      };
+      const serialized = `${JSON.stringify(payload, null, 2)}\n`;
+      await writeFileAtomicallyWithSync(this.filePath, serialized);
+
+      const stat = await fs.stat(this.filePath);
+      this.lastWrittenMtimeMs = stat.mtimeMs;
+
+      return {
         pacmtoken: trimmed,
         updatedAt,
-      },
-    };
-    const serialized = `${JSON.stringify(payload, null, 2)}\n`;
-    await writeFileAtomicallyWithSync(this.filePath, serialized);
-
-    const stat = await fs.stat(this.filePath);
-    this.lastWrittenMtimeMs = stat.mtimeMs;
-
-    return {
-      pacmtoken: trimmed,
-      updatedAt,
-      mtimeMs: stat.mtimeMs,
-    };
+        mtimeMs: stat.mtimeMs,
+      };
+    } finally {
+      this.writingCount -= 1;
+    }
   }
 
   private async readAndValidate(targetPath: string): Promise<ReadResult> {

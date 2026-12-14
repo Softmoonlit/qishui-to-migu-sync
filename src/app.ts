@@ -1,7 +1,8 @@
+import type fsSync from 'node:fs';
 import type http from 'node:http';
 import { AsyncMutex } from './auth/async-mutex.js';
 import { CredentialStore } from './auth/credential-store.js';
-import { KeepaliveManager } from './auth/keepalive.js';
+import { CredentialFileWatcher, KeepaliveManager } from './auth/keepalive.js';
 import type { AppConfig } from './config.js';
 import type { HealthSnapshot, MiguAuthStatus, SleepFn } from './domain/types.js';
 import {
@@ -30,6 +31,8 @@ export interface StartServiceOptions {
   keepaliveRetryDelaysMs?: readonly number[];
   keepaliveSleep?: SleepFn;
   onPauseKeepalive?: () => void;
+  credentialPollIntervalMs?: number;
+  watchCredentialDir?: typeof fsSync.watch;
 }
 
 export interface RunningService {
@@ -113,6 +116,29 @@ export async function startService(options: StartServiceOptions): Promise<Runnin
       miguAuth = 'expired';
     }
   }
+
+  const credentialWatcher = new CredentialFileWatcher({
+    credentialStore,
+    getCurrentToken: () => currentPacmToken,
+    verifyToken: (fileToken) => miguClient.queryUserInfo(fileToken),
+    onReloaded: ({ pacmtoken, updatedAt, rotated }) => {
+      const previousMiguAuth = miguAuth;
+      currentPacmToken = pacmtoken;
+      tokenUpdatedAt = updatedAt;
+      miguAuth = 'ok';
+      keepalive.startOrReset();
+      logger.info('auth_reloaded_from_file', {
+        previousMiguAuth,
+        miguAuth,
+        tokenUpdatedAt,
+        rotated,
+      });
+    },
+    logger,
+    pollIntervalMs: options.credentialPollIntervalMs,
+    watchDir: options.watchCredentialDir,
+  });
+  await credentialWatcher.start();
 
   const matcher = new CatalogMatcher(miguClient);
   const syncWorker = new SyncWorker({
@@ -198,19 +224,25 @@ export async function startService(options: StartServiceOptions): Promise<Runnin
     ],
   });
 
-  await new Promise<void>((resolve, reject) => {
-    const onError = (err: Error) => {
-      server.off('listening', onListening);
-      reject(err);
-    };
-    const onListening = () => {
-      server.off('error', onError);
-      resolve();
-    };
-    server.once('error', onError);
-    server.once('listening', onListening);
-    server.listen(config.port, config.host);
-  });
+  try {
+    await new Promise<void>((resolve, reject) => {
+      const onError = (err: Error) => {
+        server.off('listening', onListening);
+        reject(err);
+      };
+      const onListening = () => {
+        server.off('error', onError);
+        resolve();
+      };
+      server.once('error', onError);
+      server.once('listening', onListening);
+      server.listen(config.port, config.host);
+    });
+  } catch (error) {
+    credentialWatcher.stop();
+    keepalive.stop();
+    throw error;
+  }
 
   const address = server.address();
   const actualPort =
@@ -232,6 +264,7 @@ export async function startService(options: StartServiceOptions): Promise<Runnin
       new Promise<void>((resolve, reject) => {
         shuttingDown = true;
         keepalive.stop();
+        credentialWatcher.stop();
         syncQueue.clearPending();
         server.close((err) => {
           if (err) {
