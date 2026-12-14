@@ -236,4 +236,44 @@ describe('CredentialFileWatcher', () => {
     await waitForCondition(() => onReloaded.mock.calls.length === 1);
     expect(currentToken).toBe('good-external-token');
   });
+
+  it('retries hot reload on next poll after a transient verification failure instead of getting stuck', async () => {
+    const dir = await makeTempDir();
+    const credPath = path.join(dir, 'credentials.json');
+    const logs: string[] = [];
+    const logger = createCapturingLogger(logs);
+    const store = new CredentialStore(credPath, logger);
+
+    let currentToken: string | null = null;
+    const onReloaded = vi.fn((info: { pacmtoken: string }) => {
+      currentToken = info.pacmtoken;
+    });
+    const verifyToken = vi
+      .fn()
+      .mockRejectedValueOnce(new Error('ETIMEDOUT transient'))
+      .mockResolvedValueOnce({
+        code: '000000',
+        info: 'ok',
+        userInfoItem: undefined,
+        newPacmToken: null,
+        savedUpdatedAt: null,
+      } satisfies QueryUserInfoResult);
+
+    const watcher = new CredentialFileWatcher({
+      credentialStore: store,
+      getCurrentToken: () => currentToken,
+      verifyToken,
+      onReloaded,
+      logger,
+      pollIntervalMs: 40,
+    });
+    watchers.push(watcher);
+    await watcher.start();
+
+    await atomicWriteExternal(credPath, 'transient-then-ok-token', '2026-12-14T15:00:00.000Z');
+
+    await waitForCondition(() => onReloaded.mock.calls.length === 1, 2_000);
+    expect(verifyToken).toHaveBeenCalledTimes(2);
+    expect(currentToken).toBe('transient-then-ok-token');
+  });
 });

@@ -455,7 +455,13 @@ function assertPassportResponse(
           ? record.info
           : undefined;
 
-  if (parsedStatus !== undefined && parsedStatus !== 2000) {
+  if (parsedStatus === undefined) {
+    throw new MiguUpstreamTransientError(
+      `Migu passport returned malformed payload without status during ${operation}`,
+    );
+  }
+
+  if (parsedStatus !== 2000) {
     throw new MiguUpstreamError(
       `Migu passport rejected ${operation} (status=${parsedStatus}, message=${message ?? ''})`,
       { code: String(parsedStatus) },
@@ -708,19 +714,21 @@ export class MiguClient {
     return results;
   }
 
+  private async invokeCliCall(operation: string, fn: () => Promise<unknown>): Promise<unknown> {
+    try {
+      return await withTimeout(operation, this.timeoutMs, fn);
+    } catch (error) {
+      throw classifyPublicReadThrow(operation, error);
+    }
+  }
+
   async getPacmToken(stToken: string): Promise<GetPacmTokenResult> {
     const trimmed = stToken.trim();
     if (trimmed.length === 0) {
       throw new MiguUpstreamError('ST token must not be empty for getPacmToken');
     }
 
-    let raw: unknown;
-    try {
-      raw = await withTimeout('getPacmToken', this.timeoutMs, () => this.sdk.getPacmToken(trimmed));
-    } catch (error) {
-      throw classifyPublicReadThrow('getPacmToken', error);
-    }
-
+    const raw = await this.invokeCliCall('getPacmToken', () => this.sdk.getPacmToken(trimmed));
     if (!raw || typeof raw !== 'object') {
       throw new MiguUpstreamTransientError(
         'Migu upstream returned malformed payload during getPacmToken',
@@ -746,15 +754,9 @@ export class MiguClient {
         throw new MiguUpstreamError('Phone number must not be empty for loginPhone.getMsgCode');
       }
 
-      let raw: unknown;
-      try {
-        raw = await withTimeout('loginPhone.getMsgCode', this.timeoutMs, () =>
-          this.sdk.loginPhoneGetMsgCode(trimmedPhone),
-        );
-      } catch (error) {
-        throw classifyPublicReadThrow('loginPhone.getMsgCode', error);
-      }
-
+      const raw = await this.invokeCliCall('loginPhone.getMsgCode', () =>
+        this.sdk.loginPhoneGetMsgCode(trimmedPhone),
+      );
       const { status, message } = assertPassportResponse('loginPhone.getMsgCode', raw);
       return { status, message, raw };
     },
@@ -766,15 +768,9 @@ export class MiguClient {
         throw new MiguUpstreamError('Phone number and SMS code must not be empty for loginPhone.authn');
       }
 
-      let raw: unknown;
-      try {
-        raw = await withTimeout('loginPhone.authn', this.timeoutMs, () =>
-          this.sdk.loginPhoneAuthn(trimmedPhone, trimmedCode),
-        );
-      } catch (error) {
-        throw classifyPublicReadThrow('loginPhone.authn', error);
-      }
-
+      const raw = await this.invokeCliCall('loginPhone.authn', () =>
+        this.sdk.loginPhoneAuthn(trimmedPhone, trimmedCode),
+      );
       const { status, message, record } = assertPassportResponse('loginPhone.authn', raw);
       const resultObj =
         record.result && typeof record.result === 'object'

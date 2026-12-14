@@ -282,7 +282,6 @@ export interface CredentialFileWatcherOptions {
   onReloaded: (event: CredentialReloadEvent) => void;
   logger: Logger;
   pollIntervalMs?: number;
-  debounceMs?: number;
   watchDir?: typeof fsSync.watch;
 }
 
@@ -296,7 +295,6 @@ export class CredentialFileWatcher {
   private readonly onReloaded: (event: CredentialReloadEvent) => void;
   private readonly logger: Logger;
   private readonly pollIntervalMs: number;
-  private readonly debounceMs: number;
   private readonly watchDir: typeof fsSync.watch;
 
   private fsWatcher: fsSync.FSWatcher | null = null;
@@ -318,7 +316,6 @@ export class CredentialFileWatcher {
     this.onReloaded = options.onReloaded;
     this.logger = options.logger;
     this.pollIntervalMs = options.pollIntervalMs ?? DEFAULT_CREDENTIAL_POLL_INTERVAL_MS;
-    this.debounceMs = options.debounceMs ?? DEFAULT_WATCH_DEBOUNCE_MS;
     this.watchDir = options.watchDir ?? fsSync.watch;
   }
 
@@ -405,7 +402,7 @@ export class CredentialFileWatcher {
     this.debounceTimer = setTimeout(() => {
       this.debounceTimer = null;
       void this.checkForExternalChange();
-    }, this.debounceMs);
+    }, DEFAULT_WATCH_DEBOUNCE_MS);
   }
 
   private async tryReadMtimeMs(): Promise<number | null> {
@@ -455,14 +452,13 @@ export class CredentialFileWatcher {
         return;
       }
 
-      this.lastObservedMtimeMs = mtimeMs;
-
       const primary = await this.credentialStore.readPrimary();
       if (this.stopped || primary.status === 'missing') {
         return;
       }
 
       if (primary.status === 'corrupted') {
+        this.lastObservedMtimeMs = mtimeMs;
         this.logger.warn('credentials_file_reload_corrupted', {
           path: this.filePath,
           reason: primary.reason,
@@ -473,6 +469,7 @@ export class CredentialFileWatcher {
       const fileToken = primary.data.migu.pacmtoken;
       const fileUpdatedAt = primary.data.migu.updatedAt;
       if (fileToken === this.getCurrentToken()) {
+        this.lastObservedMtimeMs = mtimeMs;
         return;
       }
 
@@ -481,10 +478,7 @@ export class CredentialFileWatcher {
         if (this.stopped) {
           return;
         }
-        const postVerifySelfMtime = this.credentialStore.getLastWrittenMtimeMs();
-        if (postVerifySelfMtime !== null) {
-          this.lastObservedMtimeMs = postVerifySelfMtime;
-        }
+        this.lastObservedMtimeMs = this.credentialStore.getLastWrittenMtimeMs() ?? mtimeMs;
         const effectiveToken = result.newPacmToken ?? fileToken;
         const effectiveUpdatedAt = result.savedUpdatedAt ?? fileUpdatedAt;
         this.onReloaded({
@@ -494,6 +488,7 @@ export class CredentialFileWatcher {
         });
       } catch (error) {
         if (error instanceof MiguAuthExpiredError) {
+          this.lastObservedMtimeMs = mtimeMs;
           this.logger.warn('credentials_file_reload_invalid_token', {
             path: this.filePath,
             code: error.code,
@@ -502,6 +497,7 @@ export class CredentialFileWatcher {
           });
           return;
         }
+        // Leave lastObservedMtimeMs unchanged on transient failure so the next poll retries automatically.
         this.logger.warn('credentials_file_reload_failed', {
           path: this.filePath,
           error,

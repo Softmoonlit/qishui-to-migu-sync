@@ -783,6 +783,16 @@ describe('MiguClient', () => {
       MiguUpstreamError,
     );
 
+    const missingStatusClient = new MiguClient({
+      credentialStore: store,
+      mutex: new AsyncMutex(),
+      timeoutMs: 1000,
+      sdk: { loginPhoneGetMsgCode: vi.fn().mockResolvedValue({}) },
+    });
+    await expect(missingStatusClient.loginPhone.getMsgCode('13800138000')).rejects.toThrow(
+      MiguUpstreamTransientError,
+    );
+
     const timeoutClient = new MiguClient({
       credentialStore: store,
       mutex: new AsyncMutex(),
