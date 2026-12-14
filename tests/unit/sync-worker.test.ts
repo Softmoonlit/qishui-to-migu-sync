@@ -1,12 +1,12 @@
 import { describe, expect, it, vi } from 'vitest';
 import type { CatalogMatchResult, SourceTrack } from '../../src/domain/types.js';
 import { createLogger } from '../../src/logger.js';
-import { SyncQueue } from '../../src/sync/queue.js';
 import {
-  SyncWorker,
+  SyncQueue,
   deduplicateSourceTracks,
   generateBatchId,
-} from '../../src/sync/worker.js';
+} from '../../src/sync/queue.js';
+import { SyncWorker } from '../../src/sync/worker.js';
 
 function createCapturingLogger() {
   const stdoutLines: string[] = [];
@@ -135,7 +135,6 @@ describe('SyncWorker', () => {
 
     const summary = await worker.processBatch({
       batchId: '20261214-130509-abcd',
-      receivedCount: 48,
       tracks,
     });
 
@@ -200,7 +199,6 @@ describe('SyncWorker', () => {
 
     const summary = await worker.processBatch({
       batchId: '20261214-130509-0000',
-      receivedCount: 2,
       tracks: [
         { title: 'Missing 1', artists: [] },
         { title: 'Missing 2', artists: [] },

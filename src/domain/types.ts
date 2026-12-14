@@ -66,7 +66,6 @@ export type CatalogMatchResult =
 
 export interface SyncBatch {
   batchId: string;
-  receivedCount: number;
   tracks: SourceTrack[];
 }
 
