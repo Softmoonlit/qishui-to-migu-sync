@@ -51,10 +51,6 @@ export class CredentialStore {
     this.logger = logger;
   }
 
-  getFilePath(): string {
-    return this.filePath;
-  }
-
   getLastWrittenMtimeMs(): number | null {
     return this.lastWrittenMtimeMs;
   }

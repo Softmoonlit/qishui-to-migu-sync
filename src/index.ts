@@ -1,8 +1,13 @@
+import fs from 'node:fs';
 import { startService } from './app.js';
 import { loadConfig } from './config.js';
 import { createLogger } from './logger.js';
 
 async function main(): Promise<void> {
+  if (fs.existsSync('.env') && typeof process.loadEnvFile === 'function') {
+    process.loadEnvFile('.env');
+  }
+
   let config;
   try {
     config = loadConfig(process.env);

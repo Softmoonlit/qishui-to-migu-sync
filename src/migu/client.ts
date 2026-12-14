@@ -31,15 +31,27 @@ export interface MiguClientOptions {
   onTokenRotated?: (updatedAt: string) => void;
 }
 
-export class MiguUpstreamTransientError extends Error {
+interface MiguErrorOptions {
+  code?: string;
+  statusCode?: number;
+  cause?: unknown;
+}
+
+abstract class MiguClientError extends Error {
   readonly code?: string;
   readonly statusCode?: number;
 
-  constructor(message: string, options?: { code?: string; statusCode?: number; cause?: unknown }) {
+  constructor(message: string, options?: MiguErrorOptions) {
     super(message, { cause: options?.cause });
-    this.name = 'MiguUpstreamTransientError';
     this.code = options?.code;
     this.statusCode = options?.statusCode;
+  }
+}
+
+export class MiguUpstreamTransientError extends MiguClientError {
+  constructor(message: string, options?: MiguErrorOptions) {
+    super(message, options);
+    this.name = 'MiguUpstreamTransientError';
   }
 }
 
@@ -52,15 +64,10 @@ export class UpstreamTimeoutError extends MiguUpstreamTransientError {
   }
 }
 
-export class MiguAuthExpiredError extends Error {
-  readonly code?: string;
-  readonly statusCode?: number;
-
-  constructor(message: string, options?: { code?: string; statusCode?: number; cause?: unknown }) {
-    super(message, { cause: options?.cause });
+export class MiguAuthExpiredError extends MiguClientError {
+  constructor(message: string, options?: MiguErrorOptions) {
+    super(message, options);
     this.name = 'MiguAuthExpiredError';
-    this.code = options?.code;
-    this.statusCode = options?.statusCode;
   }
 }
 
@@ -104,7 +111,7 @@ function extractErrorCode(error: unknown): string | undefined {
   return typeof code === 'string' ? code : undefined;
 }
 
-function classifyUpstreamThrow(operation: string, error: unknown, isUserScoped: boolean): Error {
+function classifyUserScopedThrow(operation: string, error: unknown): Error {
   if (error instanceof MiguUpstreamTransientError || error instanceof MiguAuthExpiredError) {
     return error;
   }
@@ -113,7 +120,7 @@ function classifyUpstreamThrow(operation: string, error: unknown, isUserScoped: 
   const errorCode = extractErrorCode(error);
   const message = error instanceof Error ? error.message : String(error);
 
-  if (isUserScoped && (statusCode === 401 || statusCode === 403)) {
+  if (statusCode === 401 || statusCode === 403) {
     return new MiguAuthExpiredError(`Migu auth rejected during ${operation} (HTTP ${statusCode})`, {
       statusCode,
       cause: error,
@@ -180,11 +187,24 @@ export class MiguClient {
           this.sdk.queryUserInfo(pacmtoken),
         );
       } catch (error) {
-        throw classifyUpstreamThrow('queryUserInfo', error, true);
+        throw classifyUserScopedThrow('queryUserInfo', error);
       }
 
-      const code = raw?.data?.code !== undefined ? String(raw.data.code) : '';
-      const info = typeof raw?.data?.info === 'string' ? raw.data.info : undefined;
+      const data = raw?.data;
+      if (!data || typeof data !== 'object' || data.code === undefined || data.code === null) {
+        throw new MiguUpstreamTransientError(
+          'Migu upstream returned malformed payload without business code during queryUserInfo',
+        );
+      }
+
+      const code = String(data.code).trim();
+      const info = typeof data.info === 'string' ? data.info : undefined;
+
+      if (code.length === 0) {
+        throw new MiguUpstreamTransientError(
+          'Migu upstream returned empty business code during queryUserInfo',
+        );
+      }
 
       if (code !== '000000') {
         if (TRANSIENT_BUSINESS_CODES.has(code)) {
@@ -194,8 +214,8 @@ export class MiguClient {
           );
         }
         throw new MiguAuthExpiredError(
-          `Migu auth expired during queryUserInfo (code=${code || 'unknown'}, info=${info ?? ''})`,
-          { code: code || undefined },
+          `Migu auth expired during queryUserInfo (code=${code}, info=${info ?? ''})`,
+          { code },
         );
       }
 

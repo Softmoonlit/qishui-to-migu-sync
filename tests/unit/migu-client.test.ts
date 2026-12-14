@@ -149,6 +149,8 @@ describe('MiguClient', () => {
       () => Promise.reject(Object.assign(new Error('rate limited'), { response: { status: 429 } })),
       () => Promise.reject(Object.assign(new Error('bad gateway'), { response: { status: 502 } })),
       () => Promise.resolve({ data: { code: '199999', info: '系统繁忙' }, newPacmToken: '' }),
+      () => Promise.resolve({ data: '<html>502 gateway</html>', newPacmToken: '' }),
+      () => Promise.resolve({ data: {}, newPacmToken: '' }),
     ];
 
     for (const impl of cases) {

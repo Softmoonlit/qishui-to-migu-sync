@@ -105,6 +105,10 @@ describe('HTTP guardrails and /healthz', () => {
     expect(notFound.status).toBe(404);
     expect(await notFound.json()).toEqual({ error: 'not_found' });
 
+    const doubleSlash = await fetch(`${baseUrl}//healthz`);
+    expect(doubleSlash.status).toBe(404);
+    expect(await doubleSlash.json()).toEqual({ error: 'not_found' });
+
     const methodNotAllowed = await fetch(`${baseUrl}/healthz`, { method: 'POST' });
     expect(methodNotAllowed.status).toBe(405);
     expect(methodNotAllowed.headers.get('allow')).toContain('GET');

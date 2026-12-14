@@ -3,7 +3,7 @@ import { AsyncMutex } from './auth/async-mutex.js';
 import { CredentialStore } from './auth/credential-store.js';
 import type { AppConfig } from './config.js';
 import type { HealthSnapshot, MiguAuthStatus } from './domain/types.js';
-import { createHttpServer, type HttpRoute } from './http/server.js';
+import { createHttpServer } from './http/server.js';
 import type { Logger } from './logger.js';
 import {
   MiguAuthExpiredError,
@@ -15,7 +15,6 @@ export interface StartServiceOptions {
   config: AppConfig;
   logger: Logger;
   sdk?: MiguSdkAdapter;
-  routes?: HttpRoute[];
 }
 
 export interface RunningService {
@@ -94,7 +93,6 @@ export async function startService(options: StartServiceOptions): Promise<Runnin
     ingestToken: config.ingestToken,
     getHealth,
     logger,
-    routes: options.routes,
   });
 
   await new Promise<void>((resolve, reject) => {

@@ -60,6 +60,7 @@ export function sendJson(
   statusCode: number,
   body: unknown,
   extraHeaders?: Record<string, string>,
+  onFinish?: () => void,
 ): void {
   if (res.writableEnded) {
     return;
@@ -70,7 +71,7 @@ export function sendJson(
     'Content-Length': Buffer.byteLength(payload, 'utf8'),
     ...extraHeaders,
   });
-  res.end(payload);
+  res.end(payload, onFinish);
 }
 
 export function readBodyWithLimit(
@@ -152,6 +153,16 @@ export async function parseJsonWithSchema<T>(
   return result.data;
 }
 
+function extractPathname(rawUrl: string | undefined): string | null {
+  const input = rawUrl ?? '/';
+  const queryIndex = input.indexOf('?');
+  const pathPart = queryIndex >= 0 ? input.slice(0, queryIndex) : input;
+  if (!pathPart.startsWith('/')) {
+    return null;
+  }
+  return pathPart;
+}
+
 export function createHttpServer(options: CreateHttpServerOptions): http.Server {
   const routes: HttpRoute[] = [
     {
@@ -178,7 +189,11 @@ export function createHttpServer(options: CreateHttpServerOptions): http.Server 
 
   async function handleRequest(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
     const method = (req.method ?? 'GET').toUpperCase();
-    const urlPath = new URL(req.url ?? '/', 'http://localhost').pathname;
+    const urlPath = extractPathname(req.url);
+    if (urlPath === null) {
+      sendJson(res, 400, { error: 'invalid_request', message: 'Invalid request URL' });
+      return;
+    }
 
     const candidates = routesByPath.get(urlPath);
     if (!candidates) {
@@ -202,8 +217,15 @@ export function createHttpServer(options: CreateHttpServerOptions): http.Server 
       await matched.handler(req, res);
     } catch (error) {
       if (error instanceof PayloadTooLargeError) {
-        sendJson(res, 413, { error: 'payload_too_large' }, { Connection: 'close' });
-        req.resume();
+        sendJson(
+          res,
+          413,
+          { error: 'payload_too_large' },
+          { Connection: 'close' },
+          () => {
+            req.destroy();
+          },
+        );
         return;
       }
 

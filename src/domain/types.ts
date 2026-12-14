@@ -23,8 +23,3 @@ export interface HealthSnapshot {
   tokenUpdatedAt: string | null;
   lastSyncAt: string | null;
 }
-
-export interface SourceTrack {
-  title: string;
-  artists: string[];
-}
