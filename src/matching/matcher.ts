@@ -22,7 +22,7 @@ interface IndexedCandidate {
   parsedPlayNum: number | null;
 }
 
-function normKey(title: string): string {
+function buildCoreTitleKey(title: string): string {
   return extractCoreTitle(title).toLowerCase().replace(/\s+/g, '');
 }
 
@@ -136,12 +136,14 @@ export class CatalogMatcher {
     }
 
     // Step 4: Exact-title candidate pool partition
-    const targetKey = normKey(coreTitle);
-    const exactPool = stageB.filter((candidate) => normKey(candidate.song.songName) === targetKey);
+    const targetKey = buildCoreTitleKey(coreTitle);
+    const exactPool = stageB.filter(
+      (candidate) => buildCoreTitleKey(candidate.song.songName) === targetKey,
+    );
 
-    if (exactPool.length === 0) {
-      const firstSurvivor = stageB[0]!;
-      return toMatchedResult(coreTitle, firstSurvivor);
+    const [firstStageBSurvivor] = stageB;
+    if (exactPool.length === 0 && firstStageBSurvivor) {
+      return toMatchedResult(coreTitle, firstStageBSurvivor);
     }
 
     // Step 5: Three-tier selection inside exactPool
@@ -166,7 +168,10 @@ export class CatalogMatcher {
     }
 
     // Tier 3: Play count descending (non-null > null), tie-break by original searchIndex
-    const ranked = [...pool].sort(compareByPlayNumThenSearchIndex);
-    return toMatchedResult(coreTitle, ranked[0]!);
+    const [best] = [...pool].sort(compareByPlayNumThenSearchIndex);
+    if (!best) {
+      return { matched: false, coreTitle, reason: 'no_copyright' };
+    }
+    return toMatchedResult(coreTitle, best);
   }
 }

@@ -55,6 +55,13 @@ abstract class MiguClientError extends Error {
   }
 }
 
+export class MiguUpstreamError extends MiguClientError {
+  constructor(message: string, options?: MiguErrorOptions) {
+    super(message, options);
+    this.name = 'MiguUpstreamError';
+  }
+}
+
 export class MiguUpstreamTransientError extends MiguClientError {
   constructor(message: string, options?: MiguErrorOptions) {
     super(message, options);
@@ -120,44 +127,7 @@ function extractErrorCode(error: unknown): string | undefined {
   return typeof code === 'string' ? code : undefined;
 }
 
-function classifyUserScopedThrow(operation: string, error: unknown): Error {
-  if (error instanceof MiguUpstreamTransientError || error instanceof MiguAuthExpiredError) {
-    return error;
-  }
-
-  const statusCode = extractHttpStatus(error);
-  const errorCode = extractErrorCode(error);
-  const message = error instanceof Error ? error.message : String(error);
-
-  if (statusCode === 401 || statusCode === 403) {
-    return new MiguAuthExpiredError(`Migu auth rejected during ${operation} (HTTP ${statusCode})`, {
-      statusCode,
-      cause: error,
-    });
-  }
-
-  if (statusCode === 429 || (statusCode !== undefined && statusCode >= 500 && statusCode < 600)) {
-    return new MiguUpstreamTransientError(
-      `Migu upstream HTTP ${statusCode} during ${operation}: ${message}`,
-      { statusCode, cause: error },
-    );
-  }
-
-  if (errorCode && TRANSIENT_NETWORK_CODES.has(errorCode)) {
-    return new MiguUpstreamTransientError(
-      `Migu upstream network error (${errorCode}) during ${operation}: ${message}`,
-      { code: errorCode, cause: error },
-    );
-  }
-
-  return new MiguUpstreamTransientError(`Migu upstream error during ${operation}: ${message}`, {
-    code: errorCode,
-    statusCode,
-    cause: error,
-  });
-}
-
-function classifyPublicReadThrow(operation: string, error: unknown): Error {
+function tryClassifyTransientThrow(operation: string, error: unknown): Error | null {
   if (error instanceof MiguUpstreamTransientError) {
     return error;
   }
@@ -178,6 +148,58 @@ function classifyPublicReadThrow(operation: string, error: unknown): Error {
       `Migu upstream network error (${errorCode}) during ${operation}: ${message}`,
       { code: errorCode, cause: error },
     );
+  }
+
+  return null;
+}
+
+function classifyUserScopedThrow(operation: string, error: unknown): Error {
+  if (error instanceof MiguAuthExpiredError) {
+    return error;
+  }
+
+  const transient = tryClassifyTransientThrow(operation, error);
+  if (transient !== null) {
+    return transient;
+  }
+
+  const statusCode = extractHttpStatus(error);
+  const errorCode = extractErrorCode(error);
+  const message = error instanceof Error ? error.message : String(error);
+
+  if (statusCode === 401 || statusCode === 403) {
+    return new MiguAuthExpiredError(`Migu auth rejected during ${operation} (HTTP ${statusCode})`, {
+      statusCode,
+      cause: error,
+    });
+  }
+
+  return new MiguUpstreamTransientError(`Migu upstream error during ${operation}: ${message}`, {
+    code: errorCode,
+    statusCode,
+    cause: error,
+  });
+}
+
+function classifyPublicReadThrow(operation: string, error: unknown): Error {
+  if (error instanceof MiguUpstreamError) {
+    return error;
+  }
+
+  const transient = tryClassifyTransientThrow(operation, error);
+  if (transient !== null) {
+    return transient;
+  }
+
+  const statusCode = extractHttpStatus(error);
+  const errorCode = extractErrorCode(error);
+  const message = error instanceof Error ? error.message : String(error);
+
+  if (statusCode !== undefined && statusCode >= 400 && statusCode < 500) {
+    return new MiguUpstreamError(`Migu upstream HTTP ${statusCode} during ${operation}: ${message}`, {
+      statusCode,
+      cause: error,
+    });
   }
 
   return new MiguUpstreamTransientError(`Migu upstream error during ${operation}: ${message}`, {
@@ -214,7 +236,13 @@ function assertPublicSuccessEnvelope(
   }
 
   if (code !== '000000') {
-    throw new MiguUpstreamTransientError(
+    if (TRANSIENT_BUSINESS_CODES.has(code)) {
+      throw new MiguUpstreamTransientError(
+        `Migu upstream busy during ${operation} (code=${code}, info=${info ?? ''})`,
+        { code },
+      );
+    }
+    throw new MiguUpstreamError(
       `Migu upstream non-success code during ${operation} (code=${code}, info=${info ?? ''})`,
       { code },
     );
@@ -387,16 +415,18 @@ export class MiguClient {
     });
   }
 
-  async searchSong(text: string, page = 1): Promise<MiguSearchSong[]> {
+  private async invokePublicRead(operation: string, fn: () => Promise<unknown>): Promise<unknown> {
     let raw: unknown;
     try {
-      raw = await withTimeout('searchSong', this.timeoutMs, () => this.sdk.searchSong(text, page));
+      raw = await withTimeout(operation, this.timeoutMs, fn);
     } catch (error) {
-      throw classifyPublicReadThrow('searchSong', error);
+      throw classifyPublicReadThrow(operation, error);
     }
+    return assertPublicSuccessEnvelope(operation, raw).data;
+  }
 
-    const envelope = assertPublicSuccessEnvelope('searchSong', raw);
-    const data = envelope.data;
+  async searchSong(text: string, page = 1): Promise<MiguSearchSong[]> {
+    const data = await this.invokePublicRead('searchSong', () => this.sdk.searchSong(text, page));
     if (!data || typeof data !== 'object') {
       return [];
     }
@@ -425,17 +455,9 @@ export class MiguClient {
       return [];
     }
 
-    let raw: unknown;
-    try {
-      raw = await withTimeout('checkCanListen', this.timeoutMs, () =>
-        this.sdk.checkCanListen(trimmedIds),
-      );
-    } catch (error) {
-      throw classifyPublicReadThrow('checkCanListen', error);
-    }
-
-    const envelope = assertPublicSuccessEnvelope('checkCanListen', raw);
-    const data = envelope.data;
+    const data = await this.invokePublicRead('checkCanListen', () =>
+      this.sdk.checkCanListen(trimmedIds),
+    );
     if (!data || typeof data !== 'object') {
       return [];
     }

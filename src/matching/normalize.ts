@@ -22,8 +22,8 @@ function isVersionModifierSuffix(suffix: string): boolean {
   return VERSION_SUFFIX_ENGLISH_RE.test(suffix) || VERSION_SUFFIX_CHINESE_RE.test(suffix);
 }
 
-export function extractCoreTitle(rawTitle: string): string {
-  const trimmed = rawTitle.trim();
+export function extractCoreTitle(title: string): string {
+  const trimmed = title.trim();
   if (trimmed.length === 0) {
     return '';
   }

@@ -8,6 +8,7 @@ import { createLogger } from '../../src/logger.js';
 import {
   MiguAuthExpiredError,
   MiguClient,
+  MiguUpstreamError,
   MiguUpstreamTransientError,
   UpstreamTimeoutError,
   type MiguSdkAdapter,
@@ -37,7 +38,7 @@ describe('MiguClient', () => {
     await store.saveAtomically('old-token');
     const onTokenRotated = vi.fn();
 
-    const sdk: MiguSdkAdapter = {
+    const sdk: Partial<MiguSdkAdapter> = {
       queryUserInfo: vi.fn().mockResolvedValue({
         data: { code: '000000', info: 'success', userInfoItem: { nickname: 'test' } },
         newPacmToken: 'rotated-token-v2',
@@ -68,7 +69,7 @@ describe('MiguClient', () => {
     await store.saveAtomically('existing-valid-token');
     const onTokenRotated = vi.fn();
 
-    const sdk: MiguSdkAdapter = {
+    const sdk: Partial<MiguSdkAdapter> = {
       queryUserInfo: vi.fn().mockResolvedValue({
         data: { code: '000000', info: 'success' },
         newPacmToken: '   ',
@@ -98,7 +99,7 @@ describe('MiguClient', () => {
     const mutex = new AsyncMutex();
 
     let callCount = 0;
-    const sdk: MiguSdkAdapter = {
+    const sdk: Partial<MiguSdkAdapter> = {
       queryUserInfo: vi.fn().mockImplementation(async () => {
         callCount += 1;
         const current = callCount;
@@ -125,7 +126,7 @@ describe('MiguClient', () => {
 
   it('enforces upstream timeout and throws UpstreamTimeoutError (transient)', async () => {
     const store = await makeStore();
-    const sdk: MiguSdkAdapter = {
+    const sdk: Partial<MiguSdkAdapter> = {
       queryUserInfo: () => new Promise(() => {}),
     };
 
@@ -276,17 +277,16 @@ describe('MiguClient', () => {
 
     await expect(timeoutClient.searchSong('稻香', 1)).rejects.toThrow(UpstreamTimeoutError);
 
-    const errorCases: Array<() => Promise<unknown>> = [
+    const transientCases: Array<() => Promise<unknown>> = [
       () => Promise.reject(Object.assign(new Error('reset'), { code: 'ECONNRESET' })),
       () => Promise.reject(Object.assign(new Error('rate limited'), { response: { status: 429 } })),
       () => Promise.reject(Object.assign(new Error('server error'), { response: { status: 503 } })),
       () => Promise.resolve({ code: '199999', info: '系统繁忙' }),
-      () => Promise.resolve({ code: '500001', info: 'upstream error' }),
       () => Promise.resolve('<html>502</html>'),
       () => Promise.resolve({}),
     ];
 
-    for (const impl of errorCases) {
+    for (const impl of transientCases) {
       const client = new MiguClient({
         credentialStore: store,
         mutex: new AsyncMutex(),
@@ -298,6 +298,27 @@ describe('MiguClient', () => {
         },
       });
       await expect(client.searchSong('稻香', 1)).rejects.toThrow(MiguUpstreamTransientError);
+    }
+
+    const nonTransientCases: Array<() => Promise<unknown>> = [
+      () => Promise.reject(Object.assign(new Error('bad request'), { response: { status: 400 } })),
+      () => Promise.resolve({ code: '500001', info: 'invalid params' }),
+    ];
+
+    for (const impl of nonTransientCases) {
+      const client = new MiguClient({
+        credentialStore: store,
+        mutex: new AsyncMutex(),
+        timeoutMs: 1000,
+        sdk: {
+          queryUserInfo: vi.fn(),
+          searchSong: impl,
+          checkCanListen: vi.fn(),
+        },
+      });
+      const rejection = client.searchSong('稻香', 1);
+      await expect(rejection).rejects.toThrow(MiguUpstreamError);
+      await expect(rejection).rejects.not.toThrow(MiguUpstreamTransientError);
     }
   });
 
