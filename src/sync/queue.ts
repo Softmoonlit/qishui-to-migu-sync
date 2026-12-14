@@ -86,6 +86,14 @@ export class SyncQueue {
   }
 
   enqueue(tracks: readonly SourceTrack[]): EnqueueResult {
+    if (this.isShuttingDown()) {
+      this.pendingBatch = null;
+      return {
+        receivedCount: tracks.length,
+        skippedDuplicateBatch: false,
+      };
+    }
+
     const dedupedTracks = deduplicateSourceTracks(tracks);
     const batchHash = computeBatchHash(dedupedTracks);
 

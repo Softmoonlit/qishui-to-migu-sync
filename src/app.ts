@@ -274,7 +274,7 @@ export async function startService(options: StartServiceOptions): Promise<Runnin
       server.closeIdleConnections?.();
     });
 
-  const shutdown = createGracefulShutdown({
+  const runGracefulShutdown = createGracefulShutdown({
     logger,
     gracePeriodMs: options.shutdownGracePeriodMs,
     onShutdownStart: () => {
@@ -296,6 +296,12 @@ export async function startService(options: StartServiceOptions): Promise<Runnin
     },
   });
 
+  let shutdownInvoked = false;
+  const shutdown: ShutdownFn = (signal) => {
+    shutdownInvoked = true;
+    return runGracefulShutdown(signal);
+  };
+
   return {
     server,
     baseUrl,
@@ -303,7 +309,16 @@ export async function startService(options: StartServiceOptions): Promise<Runnin
     waitForIdle: () => syncQueue.waitForIdle(),
     shutdown,
     stop: async () => {
-      await shutdown('STOP');
+      if (shutdownInvoked) {
+        await shutdown();
+        return;
+      }
+      shuttingDown = true;
+      const closed = closeHttpServer();
+      keepalive.stop();
+      credentialWatcher.stop();
+      syncQueue.clearPending();
+      await closed;
     },
   };
 }

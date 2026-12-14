@@ -2,7 +2,7 @@ import type { Logger } from './logger.js';
 
 export const DEFAULT_SHUTDOWN_GRACE_MS = 15_000;
 
-export type ShutdownSignal = 'SIGTERM' | 'SIGINT' | (string & {});
+export type ShutdownSignal = 'SIGTERM' | 'SIGINT';
 
 export interface ShutdownResult {
   exitCode: 0 | 1;
@@ -65,7 +65,6 @@ export function createGracefulShutdown(options: GracefulShutdownOptions): Shutdo
       graceTimer = setTimeout(() => {
         resolve('timeout');
       }, gracePeriodMs);
-      graceTimer.unref?.();
     });
 
     let outcome: 'completed' | 'timeout';
@@ -109,8 +108,6 @@ export function createGracefulShutdown(options: GracefulShutdownOptions): Shutdo
 export interface SignalTarget {
   on(event: 'SIGTERM' | 'SIGINT', listener: () => void): unknown;
   off(event: 'SIGTERM' | 'SIGINT', listener: () => void): unknown;
-  emit(event: 'SIGTERM' | 'SIGINT'): boolean;
-  listenerCount(event: 'SIGTERM' | 'SIGINT'): number;
 }
 
 export interface RegisterShutdownSignalsOptions {

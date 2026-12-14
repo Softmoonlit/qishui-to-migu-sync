@@ -212,4 +212,26 @@ describe('SyncQueue bounded slot and dedup hash', () => {
     expect(processBatch).toHaveBeenCalledTimes(2);
     expect(processBatch.mock.calls[1]?.[0]?.tracks).toEqual(snapA);
   });
+
+  it('does not enqueue or refill pendingBatch once shuttingDown is true', async () => {
+    const { logger } = createCapturingLogger();
+    const processBatch = vi.fn(async (batch: SyncBatch) => completedResult(batch));
+    let shuttingDown = true;
+
+    const queue = new SyncQueue({
+      worker: { processBatch },
+      logger,
+      isShuttingDown: () => shuttingDown,
+    });
+
+    const result = queue.enqueue([{ title: '晴天', artists: ['周杰伦'] }]);
+    expect(result).toEqual({
+      receivedCount: 1,
+      skippedDuplicateBatch: false,
+    });
+    await queue.waitForIdle();
+    expect(processBatch).not.toHaveBeenCalled();
+
+    shuttingDown = false;
+  });
 });

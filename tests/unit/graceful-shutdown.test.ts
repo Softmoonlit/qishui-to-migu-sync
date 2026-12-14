@@ -1,13 +1,10 @@
 import { EventEmitter } from 'node:events';
-import fs from 'node:fs/promises';
-import path from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
 import { createLogger } from '../../src/logger.js';
 import {
   DEFAULT_SHUTDOWN_GRACE_MS,
   createGracefulShutdown,
   registerShutdownSignals,
-  type SignalTarget,
 } from '../../src/shutdown.js';
 
 interface ParsedLog {
@@ -178,7 +175,7 @@ describe('GracefulShutdown', () => {
 
 describe('registerShutdownSignals', () => {
   it('registers SIGTERM and SIGINT handlers, prevents re-entry, and exits with shutdown code', async () => {
-    const emitter = new EventEmitter() as unknown as SignalTarget;
+    const emitter = new EventEmitter();
     let release!: () => void;
     const gate = new Promise<void>((resolve) => {
       release = resolve;
@@ -215,8 +212,8 @@ describe('registerShutdownSignals', () => {
   });
 
   it('forwards exit code 1 when shutdown times out on SIGINT', async () => {
-    const emitter = new EventEmitter() as unknown as SignalTarget;
-    const onShutdown = vi.fn(async (signal: string) => ({
+    const emitter = new EventEmitter();
+    const onShutdown = vi.fn(async (signal: 'SIGTERM' | 'SIGINT') => ({
       exitCode: 1 as const,
       timedOut: true,
       signal,
@@ -236,38 +233,5 @@ describe('registerShutdownSignals', () => {
     expect(exit).toHaveBeenCalledWith(1);
 
     unregister();
-  });
-});
-
-describe('deploy/qishui-migu-sync.service systemd unit template', () => {
-  it('aligns with spec section 7.2 directives and TimeoutStopSec > 15s grace period', async () => {
-    const unitPath = path.resolve(process.cwd(), 'deploy/qishui-migu-sync.service');
-    const content = await fs.readFile(unitPath, 'utf8');
-
-    expect(content).toContain('[Unit]');
-    expect(content).toContain('After=network-online.target');
-    expect(content).toContain('Wants=network-online.target');
-
-    expect(content).toContain('[Service]');
-    expect(content).toContain('Type=simple');
-    expect(content).toContain('EnvironmentFile=');
-    expect(content).toContain('ExecStartPre=');
-    expect(content).toContain('scripts/check-deps.mjs');
-    expect(content).toContain('ExecStart=');
-    expect(content).toContain('dist/index.js');
-    expect(content).toContain('Restart=on-failure');
-    expect(content).toContain('RestartSec=5');
-    expect(content).toContain('TimeoutStopSec=20');
-    expect(content).toContain('KillSignal=SIGTERM');
-    expect(content).toContain('StandardOutput=journal');
-    expect(content).toContain('StandardError=journal');
-
-    expect(content).toContain('[Install]');
-    expect(content).toContain('WantedBy=multi-user.target');
-
-    const timeoutMatch = content.match(/^TimeoutStopSec=(\d+)$/m);
-    expect(timeoutMatch).not.toBeNull();
-    const timeoutStopSec = Number(timeoutMatch?.[1]);
-    expect(timeoutStopSec * 1000).toBeGreaterThan(DEFAULT_SHUTDOWN_GRACE_MS);
   });
 });

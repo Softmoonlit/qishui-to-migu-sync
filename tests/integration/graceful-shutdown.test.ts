@@ -1,21 +1,26 @@
+import { spawn } from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import fs from 'node:fs/promises';
+import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { startService, type RunningService } from '../../src/app.js';
 import type { AppConfig } from '../../src/config.js';
+import type { SourceTrack } from '../../src/domain/types.js';
 import { createLogger } from '../../src/logger.js';
 import type { MiguSdkAdapter } from '../../src/migu/client.js';
-import { registerShutdownSignals, type SignalTarget } from '../../src/shutdown.js';
+import { registerShutdownSignals } from '../../src/shutdown.js';
 
 interface ParsedLog {
   level: string;
   event: string;
   signal?: string;
+  port?: number;
   [key: string]: unknown;
 }
 
+const TEST_INGEST_TOKEN = 'secret-ingest-token-never-log';
 const tempDirs: string[] = [];
 const runningServices: RunningService[] = [];
 
@@ -25,9 +30,42 @@ async function makeTempDir(): Promise<string> {
   return dir;
 }
 
+function createDeferred<T = void>() {
+  let resolve!: (value: T | PromiseLike<T>) => void;
+  const promise = new Promise<T>((res) => {
+    resolve = res;
+  });
+  return { promise, resolve };
+}
+
+async function writeCredentialsFile(
+  credPath: string,
+  pacmtoken: string,
+  updatedAt = '2026-12-14T10:00:00.000Z',
+): Promise<void> {
+  await fs.writeFile(
+    credPath,
+    JSON.stringify({
+      migu: { pacmtoken, updatedAt },
+    }),
+    { mode: 0o600 },
+  );
+}
+
+function postIngestTracks(baseUrl: string, tracks: readonly SourceTrack[]): Promise<Response> {
+  return fetch(`${baseUrl}/api/v1/ingest/tracks`, {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${TEST_INGEST_TOKEN}`,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({ tracks }),
+  });
+}
+
 function createConfig(credentialsPath: string): AppConfig {
   return {
-    ingestToken: 'secret-ingest-token-never-log',
+    ingestToken: TEST_INGEST_TOKEN,
     miguTargetPlaylistId: '237996173',
     host: '127.0.0.1',
     port: 0,
@@ -69,24 +107,10 @@ describe('Graceful shutdown integration', () => {
     const credPath = path.join(dir, 'credentials.json');
     const initialToken = 'initial-pacmtoken-secret-0001';
     const rotatedToken = 'rotated-during-shutdown-secret-0002';
-
-    await fs.writeFile(
-      credPath,
-      JSON.stringify({
-        migu: {
-          pacmtoken: initialToken,
-          updatedAt: '2026-12-14T10:00:00.000Z',
-        },
-      }),
-      { mode: 0o600 },
-    );
+    await writeCredentialsFile(credPath, initialToken);
 
     const logs = createJsonLogCollector();
-
-    let enteredCkfetch!: () => void;
-    const ckfetchEntered = new Promise<void>((resolve) => {
-      enteredCkfetch = resolve;
-    });
+    const ckfetchEntered = createDeferred();
 
     const sdk: Partial<MiguSdkAdapter> = {
       queryUserInfo: vi.fn().mockResolvedValue({
@@ -117,7 +141,7 @@ describe('Graceful shutdown integration', () => {
         },
       }),
       addSongToMyList: vi.fn().mockImplementation(async () => {
-        enteredCkfetch();
+        ckfetchEntered.resolve();
         await new Promise((resolve) => setTimeout(resolve, 1_000));
         return {
           data: {
@@ -142,13 +166,10 @@ describe('Graceful shutdown integration', () => {
     });
     runningServices.push(service);
 
-    const emitter = new EventEmitter() as unknown as SignalTarget;
-    let resolveExit!: (code: number) => void;
-    const exited = new Promise<number>((resolve) => {
-      resolveExit = resolve;
-    });
+    const emitter = new EventEmitter();
+    const exited = createDeferred<number>();
     const exitSpy = vi.fn((code: number) => {
-      resolveExit(code);
+      exited.resolve(code);
     });
 
     const unregister = registerShutdownSignals({
@@ -158,22 +179,15 @@ describe('Graceful shutdown integration', () => {
     });
 
     try {
-      const ingestRes = await fetch(`${service.baseUrl}/api/v1/ingest/tracks`, {
-        method: 'POST',
-        headers: {
-          Authorization: 'Bearer secret-ingest-token-never-log',
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify({
-          tracks: [{ title: '稻香', artists: ['周杰伦'] }],
-        }),
-      });
+      const ingestRes = await postIngestTracks(service.baseUrl, [
+        { title: '稻香', artists: ['周杰伦'] },
+      ]);
       expect(ingestRes.status).toBe(202);
 
       // Wait until the worker holds the AsyncMutex inside ckfetch (addSongToMyList)
-      await ckfetchEntered;
+      await ckfetchEntered.promise;
 
-      const shutdownTriggeredAt = Date.now();
+      const shutdownTriggeredAt = performance.now();
       emitter.emit('SIGTERM');
       // Repeated signal must be ignored (idempotent / non-reentrant)
       emitter.emit('SIGINT');
@@ -181,8 +195,8 @@ describe('Graceful shutdown integration', () => {
       // New HTTP requests must be rejected immediately once shutdown starts
       await expect(fetch(`${service.baseUrl}/healthz`)).rejects.toThrow();
 
-      const exitCode = await exited;
-      const elapsedMs = Date.now() - shutdownTriggeredAt;
+      const exitCode = await exited.promise;
+      const elapsedMs = performance.now() - shutdownTriggeredAt;
 
       expect(exitCode).toBe(0);
       expect(exitSpy).toHaveBeenCalledTimes(1);
@@ -205,7 +219,7 @@ describe('Graceful shutdown integration', () => {
       const rawLogs = logs.allRaw();
       expect(rawLogs).not.toContain(initialToken);
       expect(rawLogs).not.toContain(rotatedToken);
-      expect(rawLogs).not.toContain('secret-ingest-token-never-log');
+      expect(rawLogs).not.toContain(TEST_INGEST_TOKEN);
     } finally {
       unregister();
     }
@@ -214,26 +228,11 @@ describe('Graceful shutdown integration', () => {
   it('clears pendingBatch and stops the active worker at the current track boundary', async () => {
     const dir = await makeTempDir();
     const credPath = path.join(dir, 'credentials.json');
-    await fs.writeFile(
-      credPath,
-      JSON.stringify({
-        migu: {
-          pacmtoken: 'boundary-pacmtoken-secret',
-          updatedAt: '2026-12-14T10:00:00.000Z',
-        },
-      }),
-      { mode: 0o600 },
-    );
+    await writeCredentialsFile(credPath, 'boundary-pacmtoken-secret');
 
     const logs = createJsonLogCollector();
-    let enteredFirstSearch!: () => void;
-    const firstSearchEntered = new Promise<void>((resolve) => {
-      enteredFirstSearch = resolve;
-    });
-    let releaseFirstSearch!: () => void;
-    const firstSearchGate = new Promise<void>((resolve) => {
-      releaseFirstSearch = resolve;
-    });
+    const firstSearchEntered = createDeferred();
+    const firstSearchGate = createDeferred();
 
     const searchedTitles: string[] = [];
     const sdk: Partial<MiguSdkAdapter> = {
@@ -244,8 +243,8 @@ describe('Graceful shutdown integration', () => {
       searchSong: vi.fn().mockImplementation(async (title: string) => {
         searchedTitles.push(title);
         if (searchedTitles.length === 1) {
-          enteredFirstSearch();
-          await firstSearchGate;
+          firstSearchEntered.resolve();
+          await firstSearchGate.promise;
         }
         return {
           code: '000000',
@@ -263,39 +262,23 @@ describe('Graceful shutdown integration', () => {
     });
     runningServices.push(service);
 
-    const res1 = await fetch(`${service.baseUrl}/api/v1/ingest/tracks`, {
-      method: 'POST',
-      headers: {
-        Authorization: 'Bearer secret-ingest-token-never-log',
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify({
-        tracks: [
-          { title: '第一首', artists: ['歌手A'] },
-          { title: '第二首', artists: ['歌手B'] },
-          { title: '第三首', artists: ['歌手C'] },
-        ],
-      }),
-    });
+    const res1 = await postIngestTracks(service.baseUrl, [
+      { title: '第一首', artists: ['歌手A'] },
+      { title: '第二首', artists: ['歌手B'] },
+      { title: '第三首', artists: ['歌手C'] },
+    ]);
     expect(res1.status).toBe(202);
 
-    await firstSearchEntered;
+    await firstSearchEntered.promise;
 
     // Enqueue a second batch into pendingBatch while batch 1 is in-flight
-    const res2 = await fetch(`${service.baseUrl}/api/v1/ingest/tracks`, {
-      method: 'POST',
-      headers: {
-        Authorization: 'Bearer secret-ingest-token-never-log',
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify({
-        tracks: [{ title: '待跑批次曲目', artists: ['歌手D'] }],
-      }),
-    });
+    const res2 = await postIngestTracks(service.baseUrl, [
+      { title: '待跑批次曲目', artists: ['歌手D'] },
+    ]);
     expect(res2.status).toBe(202);
 
     const shutdownPromise = service.shutdown('SIGTERM');
-    releaseFirstSearch();
+    firstSearchGate.resolve();
 
     const result = await shutdownPromise;
     await service.waitForIdle();
@@ -312,31 +295,15 @@ describe('Graceful shutdown integration', () => {
   it('stops the active worker at the current chunk boundary after waiting for the in-flight chunk ckfetch', async () => {
     const dir = await makeTempDir();
     const credPath = path.join(dir, 'credentials.json');
-    const initialToken = 'chunk-initial-token-secret';
     const rotatedToken = 'chunk-rotated-token-secret';
-    await fs.writeFile(
-      credPath,
-      JSON.stringify({
-        migu: {
-          pacmtoken: initialToken,
-          updatedAt: '2026-12-14T10:00:00.000Z',
-        },
-      }),
-      { mode: 0o600 },
-    );
+    await writeCredentialsFile(credPath, 'chunk-initial-token-secret');
 
     const logs = createJsonLogCollector();
-    let enteredFirstChunk!: () => void;
-    const firstChunkEntered = new Promise<void>((resolve) => {
-      enteredFirstChunk = resolve;
-    });
-    let releaseFirstChunk!: () => void;
-    const firstChunkGate = new Promise<void>((resolve) => {
-      releaseFirstChunk = resolve;
-    });
+    const firstChunkEntered = createDeferred();
+    const firstChunkGate = createDeferred();
 
     const addedChunks: string[] = [];
-    const tracks = Array.from({ length: 25 }, (_, i) => ({
+    const tracks: SourceTrack[] = Array.from({ length: 25 }, (_, i) => ({
       title: `曲目${i + 1}`,
       artists: [`歌手${i + 1}`],
     }));
@@ -375,25 +342,27 @@ describe('Graceful shutdown integration', () => {
           })),
         },
       })),
-      addSongToMyList: vi.fn().mockImplementation(async (_token: string, _playlistId: string, contentIds: string) => {
-        addedChunks.push(contentIds);
-        if (addedChunks.length === 1) {
-          enteredFirstChunk();
-          await firstChunkGate;
-        }
-        return {
-          data: {
-            code: '000000',
-            info: 'ok',
+      addSongToMyList: vi
+        .fn()
+        .mockImplementation(async (_token: string, _playlistId: string, contentIds: string) => {
+          addedChunks.push(contentIds);
+          if (addedChunks.length === 1) {
+            firstChunkEntered.resolve();
+            await firstChunkGate.promise;
+          }
+          return {
             data: {
-              musicListId: '237996173',
-              successNum: String(contentIds.split(',').length),
-              fail2RepeatContentIdList: [],
+              code: '000000',
+              info: 'ok',
+              data: {
+                musicListId: '237996173',
+                successNum: String(contentIds.split(',').length),
+                fail2RepeatContentIdList: [],
+              },
             },
-          },
-          newPacmToken: rotatedToken,
-        };
-      }),
+            newPacmToken: rotatedToken,
+          };
+        }),
     };
 
     const service = await startService({
@@ -404,19 +373,12 @@ describe('Graceful shutdown integration', () => {
     });
     runningServices.push(service);
 
-    const res = await fetch(`${service.baseUrl}/api/v1/ingest/tracks`, {
-      method: 'POST',
-      headers: {
-        Authorization: 'Bearer secret-ingest-token-never-log',
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify({ tracks }),
-    });
+    const res = await postIngestTracks(service.baseUrl, tracks);
     expect(res.status).toBe(202);
 
-    await firstChunkEntered;
+    await firstChunkEntered.promise;
     const shutdownPromise = service.shutdown('SIGINT');
-    releaseFirstChunk();
+    firstChunkGate.resolve();
 
     const result = await shutdownPromise;
     await service.waitForIdle();
@@ -426,7 +388,6 @@ describe('Graceful shutdown integration', () => {
       timedOut: false,
       signal: 'SIGINT',
     });
-    // Only the first 20-track chunk ran; the remaining 5-track chunk was stopped at the chunk boundary
     expect(addedChunks).toHaveLength(1);
     expect(addedChunks[0]?.split(',')).toHaveLength(20);
 
@@ -439,26 +400,11 @@ describe('Graceful shutdown integration', () => {
   it('logs WARN shutdown_timeout_forced and returns exit code 1 when in-flight ckfetch exceeds grace period', async () => {
     const dir = await makeTempDir();
     const credPath = path.join(dir, 'credentials.json');
-    await fs.writeFile(
-      credPath,
-      JSON.stringify({
-        migu: {
-          pacmtoken: 'timeout-pacmtoken-secret',
-          updatedAt: '2026-12-14T10:00:00.000Z',
-        },
-      }),
-      { mode: 0o600 },
-    );
+    await writeCredentialsFile(credPath, 'timeout-pacmtoken-secret');
 
     const logs = createJsonLogCollector();
-    let enteredCkfetch!: () => void;
-    const ckfetchEntered = new Promise<void>((resolve) => {
-      enteredCkfetch = resolve;
-    });
-    let releaseHungCkfetch!: () => void;
-    const hungCkfetchGate = new Promise<void>((resolve) => {
-      releaseHungCkfetch = resolve;
-    });
+    const ckfetchEntered = createDeferred();
+    const hungCkfetchGate = createDeferred();
 
     const sdk: Partial<MiguSdkAdapter> = {
       queryUserInfo: vi.fn().mockResolvedValue({
@@ -489,8 +435,8 @@ describe('Graceful shutdown integration', () => {
         },
       }),
       addSongToMyList: vi.fn().mockImplementation(async () => {
-        enteredCkfetch();
-        await hungCkfetchGate;
+        ckfetchEntered.resolve();
+        await hungCkfetchGate.promise;
         return {
           data: {
             code: '000000',
@@ -512,19 +458,12 @@ describe('Graceful shutdown integration', () => {
     runningServices.push(service);
 
     try {
-      const ingestRes = await fetch(`${service.baseUrl}/api/v1/ingest/tracks`, {
-        method: 'POST',
-        headers: {
-          Authorization: 'Bearer secret-ingest-token-never-log',
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify({
-          tracks: [{ title: '晴天', artists: ['周杰伦'] }],
-        }),
-      });
+      const ingestRes = await postIngestTracks(service.baseUrl, [
+        { title: '晴天', artists: ['周杰伦'] },
+      ]);
       expect(ingestRes.status).toBe(202);
 
-      await ckfetchEntered;
+      await ckfetchEntered.promise;
 
       const result = await service.shutdown('SIGTERM');
       expect(result).toEqual({
@@ -534,13 +473,118 @@ describe('Graceful shutdown integration', () => {
       });
 
       const stderrEvents = logs.parseStderr();
-      expect(stderrEvents.some((e) => e.level === 'warn' && e.event === 'shutdown_timeout_forced')).toBe(
-        true,
-      );
+      expect(
+        stderrEvents.some((e) => e.level === 'warn' && e.event === 'shutdown_timeout_forced'),
+      ).toBe(true);
       expect(logs.parseStdout().map((e) => e.event)).toContain('shutdown_started');
       expect(logs.parseStdout().map((e) => e.event)).not.toContain('shutdown_completed');
     } finally {
-      releaseHungCkfetch();
+      hungCkfetchGate.resolve();
+    }
+  });
+
+  it('exits with code 0 and emits shutdown logs when real child process receives OS SIGTERM', async () => {
+    const dir = await makeTempDir();
+    const credPath = path.join(dir, 'missing-credentials.json');
+    const entryPath = path.resolve(process.cwd(), 'src/index.ts');
+
+    const freePort = await new Promise<number>((resolve, reject) => {
+      const probe = net.createServer();
+      probe.once('error', reject);
+      probe.listen(0, '127.0.0.1', () => {
+        const addr = probe.address();
+        const port = addr && typeof addr !== 'string' ? addr.port : 0;
+        probe.close((err) => (err ? reject(err) : resolve(port)));
+      });
+    });
+
+    const child = spawn(process.execPath, ['--import', 'tsx', entryPath], {
+      cwd: process.cwd(),
+      env: {
+        ...process.env,
+        INGEST_TOKEN: TEST_INGEST_TOKEN,
+        MIGU_TARGET_PLAYLIST_ID: '237996173',
+        HOST: '127.0.0.1',
+        PORT: String(freePort),
+        CREDENTIALS_PATH: credPath,
+        LOG_LEVEL: 'info',
+        LOG_FORMAT: 'json',
+      },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+
+    const stdoutLines: string[] = [];
+    const stderrChunks: string[] = [];
+    const listeningPort = createDeferred<number>();
+
+    child.stderr.setEncoding('utf8');
+    child.stderr.on('data', (chunk: string) => {
+      stderrChunks.push(chunk);
+    });
+
+    let stdoutBuffer = '';
+    child.stdout.setEncoding('utf8');
+    child.stdout.on('data', (chunk: string) => {
+      stdoutBuffer += chunk;
+      const lines = stdoutBuffer.split('\n');
+      stdoutBuffer = lines.pop() ?? '';
+      for (const line of lines) {
+        if (!line.trim()) {
+          continue;
+        }
+        stdoutLines.push(line);
+        try {
+          const parsed = JSON.parse(line) as ParsedLog;
+          if (parsed.event === 'http_server_listening' && typeof parsed.port === 'number') {
+            listeningPort.resolve(parsed.port);
+          }
+        } catch {
+          // ignore non-JSON lines
+        }
+      }
+    });
+
+    const exitResult = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>(
+      (resolve, reject) => {
+        child.once('error', reject);
+        child.once('exit', (code, signal) => resolve({ code, signal }));
+      },
+    );
+
+    try {
+      const port = await Promise.race([
+        listeningPort.promise,
+        exitResult.then(({ code, signal }) => {
+          throw new Error(
+            `Child exited prematurely (code=${String(code)}, signal=${String(signal)}): ${stderrChunks.join('')}`,
+          );
+        }),
+      ]);
+      const healthRes = await fetch(`http://127.0.0.1:${port}/healthz`);
+      expect(healthRes.status).toBe(200);
+
+      child.kill('SIGTERM');
+      const { code, signal } = await exitResult;
+
+      expect(signal).toBeNull();
+      expect(code).toBe(0);
+
+      const events = stdoutLines
+        .map((line) => {
+          try {
+            return (JSON.parse(line) as ParsedLog).event;
+          } catch {
+            return null;
+          }
+        })
+        .filter((e): e is string => e !== null);
+      expect(events).toContain('shutdown_started');
+      expect(events).toContain('shutdown_completed');
+      expect(stdoutLines.join('\n')).not.toContain(TEST_INGEST_TOKEN);
+    } finally {
+      if (child.exitCode === null && !child.killed) {
+        child.kill('SIGKILL');
+      }
     }
   });
 });
